@@ -117,8 +117,21 @@ class ImageWindow(QMainWindow):
         self._is_fullscreen: bool = False
         self._pre_fullscreen_geometry = None
 
+        # 开启鼠标追踪，使 mouseMoveEvent 在无按键时也能触发
+        self.setMouseTracking(True)
+
         self._build_ui()
         self._connect_signals()
+
+    def eventFilter(self, obj, event):
+        """事件过滤器：全屏时监控画布上的鼠标移动。"""
+        if self._is_fullscreen and event.type() == event.MouseMove:
+            if obj == self.canvas:
+                pos = event.pos()
+                # 加上画布在窗口中的偏移（全屏时画布是中央控件，y=0 就是顶部）
+                if pos.y() < 50 or (self.canvas.mapTo(self, pos).y()) < 50:
+                    self.drawer.show_drawer()
+        return super().eventFilter(obj, event)
 
     def _build_ui(self):
         # 中央画布
@@ -258,6 +271,9 @@ class ImageWindow(QMainWindow):
 
     def _connect_signals(self):
         self.canvas.view_changed.connect(self._update_status)
+        # 给画布安装事件过滤器以捕获鼠标移动
+        self.canvas.installEventFilter(self)
+        self.canvas.setMouseTracking(True)
 
     # ============================================================
     # 事件处理
