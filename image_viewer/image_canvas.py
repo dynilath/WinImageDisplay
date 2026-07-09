@@ -210,6 +210,7 @@ class ImageCanvas(QWidget):
             sx = w / iw
             sy = h / ih
             self._scale = min(sx, sy) * 0.9
+        # 图片中心对齐窗口中心
         self._offset = QPointF(w / 2.0, h / 2.0)
 
     def reset_view(self):

@@ -1,10 +1,11 @@
 """独立图片窗口：可多开，支持全屏，全屏时控制变为自动隐藏抽屉。"""
 
 import os
+import json
 from typing import Optional
 
-from PyQt5.QtCore import Qt, QPoint, QPointF, QSize, QTimer, pyqtSignal, QPropertyAnimation, QRect, QEasingCurve
-from PyQt5.QtGui import QIcon, QFont, QCursor
+from PyQt5.QtCore import Qt, QPoint, QPointF, QSize, QTimer, pyqtSignal, QPropertyAnimation, QRect, QRectF, QEasingCurve
+from PyQt5.QtGui import QIcon, QFont, QCursor, QPixmap
 from PyQt5.QtWidgets import (
     QMainWindow,
     QWidget,
@@ -52,7 +53,6 @@ class DrawerWidget(QWidget):
         self._hide_timer.setSingleShot(True)
         self._hide_timer.timeout.connect(self.hide_drawer)
 
-        # 半透明背景
         self.setAttribute(Qt.WA_TranslucentBackground, False)
         self.setStyleSheet("""
             DrawerWidget, QWidget#drawerWidget {
@@ -61,7 +61,6 @@ class DrawerWidget(QWidget):
             }
         """)
         self.setObjectName("drawerWidget")
-
         self.setFixedHeight(48)
 
     def show_drawer(self):
@@ -97,7 +96,7 @@ class DrawerWidget(QWidget):
 class ImageWindow(QMainWindow):
     """独立图片显示窗口，可多开。"""
 
-    window_closed = pyqtSignal(object)  # 发出自身引用
+    window_closed = pyqtSignal(object)
 
     def __init__(self, window_id: int, settings_manager=None, parent=None):
         super().__init__(parent)
@@ -107,38 +106,32 @@ class ImageWindow(QMainWindow):
         self.resize(900, 650)
         self.setMinimumSize(300, 200)
 
-        # 校准状态
         self._image_mm_per_px: float = 0.0
         self._screen_dpi: float = 0.0
         self._calibrated: bool = False
         self._wizard: Optional[CalibrationWizard] = None
 
-        # 全屏状态
         self._is_fullscreen: bool = False
         self._pre_fullscreen_geometry = None
 
-        # 开启鼠标追踪，使 mouseMoveEvent 在无按键时也能触发
         self.setMouseTracking(True)
 
         self._build_ui()
         self._connect_signals()
 
     def eventFilter(self, obj, event):
-        """事件过滤器：全屏时监控画布上的鼠标移动。"""
         if self._is_fullscreen and event.type() == event.MouseMove:
             if obj == self.canvas:
                 pos = event.pos()
-                # 加上画布在窗口中的偏移（全屏时画布是中央控件，y=0 就是顶部）
                 if pos.y() < 50 or (self.canvas.mapTo(self, pos).y()) < 50:
                     self.drawer.show_drawer()
         return super().eventFilter(obj, event)
 
     def _build_ui(self):
-        # 中央画布
         self.canvas = ImageCanvas()
         self.setCentralWidget(self.canvas)
 
-        # 顶部工具栏（正常模式）
+        # 顶部工具栏
         self.toolbar = self.addToolBar("工具栏")
         self.toolbar.setMovable(False)
         self.toolbar.setIconSize(QSize(18, 18))
@@ -152,10 +145,12 @@ class ImageWindow(QMainWindow):
         self.toolbar.addSeparator()
 
         self.action_rotate_left = QAction("↺ 左转", self)
+        self.action_rotate_left.setToolTip("向左旋转 90°")
         self.action_rotate_left.triggered.connect(self._on_rotate_left)
         self.toolbar.addAction(self.action_rotate_left)
 
         self.action_rotate_right = QAction("↻ 右转", self)
+        self.action_rotate_right.setToolTip("向右旋转 90°")
         self.action_rotate_right.triggered.connect(self._on_rotate_right)
         self.toolbar.addAction(self.action_rotate_right)
 
@@ -178,11 +173,8 @@ class ImageWindow(QMainWindow):
 
         self.toolbar.addSeparator()
 
-        self.action_reset = QAction("🔄 重置", self)
-        self.action_reset.triggered.connect(self._on_reset_view)
-        self.toolbar.addAction(self.action_reset)
-
-        self.action_real_1to1 = QAction("📏 1:1", self)
+        self.action_real_1to1 = QAction("📏 物理1:1", self)
+        self.action_real_1to1.setToolTip("重置到校准结果，让屏幕显示尺寸等于现实物理尺寸")
         self.action_real_1to1.triggered.connect(self._on_real_1to1)
         self.toolbar.addAction(self.action_real_1to1)
 
@@ -190,6 +182,17 @@ class ImageWindow(QMainWindow):
         self.action_calibrate.setShortcut("Ctrl+K")
         self.action_calibrate.triggered.connect(self._on_open_calibrator)
         self.toolbar.addAction(self.action_calibrate)
+
+        self.toolbar.addSeparator()
+
+        self.action_save_config = QAction("💾 保存配置", self)
+        self.action_save_config.setShortcut("Ctrl+S")
+        self.action_save_config.triggered.connect(self._on_save_config)
+        self.toolbar.addAction(self.action_save_config)
+
+        self.action_open_config = QAction("📁 打开配置", self)
+        self.action_open_config.triggered.connect(self._on_open_config)
+        self.toolbar.addAction(self.action_open_config)
 
         self.toolbar.addSeparator()
 
@@ -212,21 +215,20 @@ class ImageWindow(QMainWindow):
         btn_open.clicked.connect(self._on_open_image)
         drawer_layout.addWidget(btn_open)
 
+        # 左旋 - 文字符号，颜色自适应主题
         btn_rot_l = ToolButton() if FLUENT_AVAILABLE else PushButton("↺")
-        if FLUENT_AVAILABLE:
-            btn_rot_l.setIcon(FIF.SYNC)
-        btn_rot_l.setToolTip("左转90°")
+        btn_rot_l.setText("↺")
+        btn_rot_l.setToolTip("向左旋转 90°")
         btn_rot_l.clicked.connect(self._on_rotate_left)
         drawer_layout.addWidget(btn_rot_l)
 
+        # 右旋 - 文字符号，颜色自适应主题
         btn_rot_r = ToolButton() if FLUENT_AVAILABLE else PushButton("↻")
-        if FLUENT_AVAILABLE:
-            btn_rot_r.setIcon(FIF.SYNC)
-        btn_rot_r.setToolTip("右转90°")
+        btn_rot_r.setText("↻")
+        btn_rot_r.setToolTip("向右旋转 90°")
         btn_rot_r.clicked.connect(self._on_rotate_right)
         drawer_layout.addWidget(btn_rot_r)
 
-        # 锁定切换按钮
         self.tb_lock_zoom = ToggleButton("缩放锁") if FLUENT_AVAILABLE else ToggleButton("缩放锁")
         self.tb_lock_zoom.clicked.connect(self._on_lock_zoom)
         drawer_layout.addWidget(self.tb_lock_zoom)
@@ -239,17 +241,10 @@ class ImageWindow(QMainWindow):
         self.tb_lock_rot.clicked.connect(self._on_lock_rot)
         drawer_layout.addWidget(self.tb_lock_rot)
 
-        btn_reset = ToolButton() if FLUENT_AVAILABLE else PushButton("重置")
-        if FLUENT_AVAILABLE:
-            btn_reset.setIcon(FIF.HOME)
-        btn_reset.setToolTip("重置视图")
-        btn_reset.clicked.connect(self._on_reset_view)
-        drawer_layout.addWidget(btn_reset)
-
         btn_1to1 = ToolButton() if FLUENT_AVAILABLE else PushButton("1:1")
         if FLUENT_AVAILABLE:
             btn_1to1.setIcon(FIF.ZOOM)
-        btn_1to1.setToolTip("现实1:1")
+        btn_1to1.setToolTip("物理1:1")
         btn_1to1.clicked.connect(self._on_real_1to1)
         drawer_layout.addWidget(btn_1to1)
 
@@ -262,22 +257,18 @@ class ImageWindow(QMainWindow):
 
         drawer_layout.addStretch()
 
-        btn_exit_fs = ToolButton() if FLUENT_AVAILABLE else PushButton("退出全屏")
-        if FLUENT_AVAILABLE:
-            btn_exit_fs.setIcon(FIF.CANCEL)
+        # 退出全屏 - 文字 ×，颜色自适应主题
+        btn_exit_fs = ToolButton() if FLUENT_AVAILABLE else PushButton("×")
+        btn_exit_fs.setText("×")
         btn_exit_fs.setToolTip("退出全屏 (F11)")
         btn_exit_fs.clicked.connect(self._toggle_fullscreen)
         drawer_layout.addWidget(btn_exit_fs)
 
     def _connect_signals(self):
         self.canvas.view_changed.connect(self._update_status)
-        # 给画布安装事件过滤器以捕获鼠标移动
         self.canvas.installEventFilter(self)
         self.canvas.setMouseTracking(True)
 
-    # ============================================================
-    # 事件处理
-    # ============================================================
     def _on_open_image(self):
         path, _ = QFileDialog.getOpenFileName(
             self, "打开图片", "",
@@ -296,16 +287,18 @@ class ImageWindow(QMainWindow):
     def _on_lock_zoom(self, checked=None):
         if checked is None:
             checked = not self.canvas.lock_zoom
-            self.action_lock_zoom.setChecked(checked)
         self.canvas.lock_zoom = checked
         self.tb_lock_zoom.setChecked(checked)
         self.action_lock_zoom.setChecked(checked)
+        if checked:
+            self.canvas.setCursor(Qt.ForbiddenCursor)
+        else:
+            self.canvas.setCursor(Qt.ArrowCursor)
         self._update_status()
 
     def _on_lock_pan(self, checked=None):
         if checked is None:
             checked = not self.canvas.lock_pan
-            self.action_lock_pan.setChecked(checked)
         self.canvas.lock_pan = checked
         self.tb_lock_pan.setChecked(checked)
         self.action_lock_pan.setChecked(checked)
@@ -314,18 +307,14 @@ class ImageWindow(QMainWindow):
     def _on_lock_rot(self, checked=None):
         if checked is None:
             checked = not self.canvas.lock_rotation
-            self.action_lock_rot.setChecked(checked)
         self.canvas.lock_rotation = checked
         self.tb_lock_rot.setChecked(checked)
         self.action_lock_rot.setChecked(checked)
         self._update_status()
 
-    def _on_reset_view(self):
-        self.canvas.reset_view()
-
     def _on_real_1to1(self):
         if not self._calibrated or self._image_mm_per_px <= 0 or self._screen_dpi <= 0:
-            QMessageBox.information(self, "提示", "请先完成校准向导后再使用「现实1:1」功能。")
+            QMessageBox.information(self, "提示", "请先完成校准向导后再使用「物理1:1」功能。")
             return
         if not self.canvas.has_image:
             return
@@ -333,6 +322,8 @@ class ImageWindow(QMainWindow):
         target_scale = screen_ppmm * self._image_mm_per_px
         if target_scale > 0:
             self.canvas.scale = target_scale
+            w, h = self.canvas.width(), self.canvas.height()
+            self.canvas.offset = QPointF(w / 2.0, h / 2.0)
             self.canvas.update()
 
     def _on_open_calibrator(self):
@@ -354,10 +345,61 @@ class ImageWindow(QMainWindow):
         self._image_mm_per_px = mm_per_px
         self._screen_dpi = screen_dpi
         self._calibrated = mm_per_px > 0 and screen_dpi > 0
+        if self._calibrated:
+            self._on_real_1to1()
 
-    # ============================================================
-    # 全屏
-    # ============================================================
+    def _on_save_config(self):
+        if not self.canvas.has_image:
+            QMessageBox.information(self, "提示", "请先打开一张图片。")
+            return
+        default_name = os.path.basename(self.canvas.image_path or "配置") + ".json"
+        path, _ = QFileDialog.getSaveFileName(
+            self, "保存配置", default_name, "配置文件 (*.json)"
+        )
+        if not path:
+            return
+        data = self.get_current_settings()
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            if FLUENT_AVAILABLE:
+                InfoBar.success(title="成功", content=f"配置已保存到 {os.path.basename(path)}",
+                                parent=self, duration=2000, position=InfoBarPosition.TOP)
+            else:
+                QMessageBox.information(self, "成功", "配置已保存。")
+        except Exception as e:
+            QMessageBox.warning(self, "错误", f"保存失败：{e}")
+
+    def _on_open_config(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "打开配置", "", "配置文件 (*.json)"
+        )
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            self.load_settings(
+                image_path=data.get("image_path", ""),
+                scale=data.get("scale", 1.0),
+                offset_x=data.get("offset_x", 0.0),
+                offset_y=data.get("offset_y", 0.0),
+                rotation=data.get("rotation", 0.0),
+                lock_zoom=data.get("lock_zoom", False),
+                lock_pan=data.get("lock_pan", False),
+                lock_rotation=data.get("lock_rotation", False),
+                image_mm_per_px=data.get("image_mm_per_px", 0.0),
+                screen_dpi=data.get("screen_dpi", 0.0),
+                calibrated=data.get("calibrated", False),
+            )
+            if FLUENT_AVAILABLE:
+                InfoBar.success(title="成功", content="配置已恢复",
+                                parent=self, duration=2000, position=InfoBarPosition.TOP)
+            else:
+                QMessageBox.information(self, "成功", "配置已恢复。")
+        except Exception as e:
+            QMessageBox.warning(self, "错误", f"打开配置失败：{e}")
+
     def _toggle_fullscreen(self):
         if not self._is_fullscreen:
             self._pre_fullscreen_geometry = self.geometry()
@@ -377,7 +419,6 @@ class ImageWindow(QMainWindow):
             self.action_fullscreen.setText("全屏")
 
     def _position_drawer(self):
-        """把抽屉定位在窗口顶部居中。"""
         dw = self.drawer.sizeHint().width()
         dh = self.drawer.height()
         self.drawer.setGeometry(
@@ -393,32 +434,21 @@ class ImageWindow(QMainWindow):
             self._position_drawer()
 
     def mouseMoveEvent(self, event):
-        """全屏时鼠标靠近顶部显示抽屉。"""
         if self._is_fullscreen:
             if event.pos().y() < 50:
                 self.drawer.show_drawer()
         super().mouseMoveEvent(event)
 
-    # ============================================================
-    # 状态
-    # ============================================================
     def _update_status(self):
         pass
 
-    # ============================================================
-    # 关闭
-    # ============================================================
     def closeEvent(self, event):
         self.window_closed.emit(self)
         super().closeEvent(event)
 
-    # ============================================================
-    # 设置恢复
-    # ============================================================
     def load_settings(self, image_path: str, scale: float, offset_x: float, offset_y: float,
                       rotation: float, lock_zoom: bool, lock_pan: bool, lock_rotation: bool,
                       image_mm_per_px: float, screen_dpi: float, calibrated: bool):
-        """从设置恢复窗口状态。"""
         if image_path and os.path.exists(image_path):
             self.canvas.load_image(image_path)
             self.canvas.rotation = rotation
@@ -436,11 +466,12 @@ class ImageWindow(QMainWindow):
             self._image_mm_per_px = image_mm_per_px
             self._screen_dpi = screen_dpi
             self._calibrated = calibrated
+            if lock_zoom:
+                self.canvas.setCursor(Qt.ForbiddenCursor)
             self.canvas.update()
             self.setWindowTitle(f"图片窗口 #{self.window_id} - {os.path.basename(image_path)}")
 
     def get_current_settings(self) -> dict:
-        """获取当前窗口设置。"""
         return {
             "image_path": self.canvas.image_path,
             "scale": self.canvas.scale,
