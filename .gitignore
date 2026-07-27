@@ -23,6 +23,7 @@ env/
 .idea/
 *.swp
 *.swo
+.workbuddy/
 
 # OS
 Thumbs.db

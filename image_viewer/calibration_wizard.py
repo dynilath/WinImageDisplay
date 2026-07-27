@@ -1,9 +1,9 @@
-"""校准向导：引导用户画两条线，第二步缩放到等长完成校准。
+"""校准向导：画两条线完成校准——软件自动对齐。
 
 步骤：
 0. 说明页
-1. 画第一条线（图片中已知现实长度的图形）+ 输入现实长度
-2. 画第二条线（用现实尺子量屏幕）+ 缩放使两条线等长
+1. 画第一条线（图片中已知现实长度的线段）+ 输入现实长度
+2. 用现实尺子贴屏幕，画第二条线对齐物理物体 → 软件自动对齐
 3. 完成页：显示校准结果
 """
 
@@ -74,9 +74,9 @@ class IntroPage(WizardPage):
         intro = (
             "本向导帮助您建立精确的尺寸映射，使图片上的图形尺寸与现实尺寸对应。\n\n"
             "校准分两步：\n"
-            "1️⃣ 在图片上画一条线，输入它代表的现实长度（例如图中某实际 100mm 的边）。\n\n"
-            "2️⃣ 用现实尺子量屏幕，画一条线。然后调整缩放，使第二条线和第一条线"
-            "在屏幕上等长。这表示图片1:1对应现实尺寸。\n\n"
+            "1️⃣ 在图片上画一条线，输入它代表的现实长度（例如图中某格线实际 25mm）。\n\n"
+            "2️⃣ 把一把现实尺子贴到屏幕上，画第二条线对齐尺子上的刻度，长度与第一步"
+            "的现实长度相同。软件自动计算缩放比例使图片与现实1:1对齐。\n\n"
             "请准备一把现实中的尺子（单位 mm）。"
         )
         label = BodyLabel(intro) if FLUENT_AVAILABLE else QLabel(intro)
@@ -140,61 +140,37 @@ class DrawLinePage1(WizardPage):
 
 
 class DrawLinePage2(WizardPage):
-    """第二步：画第二条线 + 缩放到等长。"""
+    """第二步：画第二条线（对齐屏幕上的物理物体），软件自动对齐。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        title = SubtitleLabel("步骤 2 / 2：画屏幕线并缩放到等长") if FLUENT_AVAILABLE else QLabel("步骤 2 / 2：画屏幕线并缩放到等长")
+        title = SubtitleLabel("步骤 2 / 2：用尺子量屏幕画线") if FLUENT_AVAILABLE else QLabel("步骤 2 / 2：用尺子量屏幕画线")
         self.layout_main.addWidget(title)
 
         guide = BodyLabel(
-            "请拿一把现实尺子贴在屏幕上，画一条线。然后用下方滑块或滚轮调整缩放，"
-            "使第二条线（黄色）的屏幕长度等于第一条线（青色）的屏幕长度。\n"
-            "当两条线等长时，表示图片1:1对应现实尺寸。"
+            "请将现实尺子贴到屏幕上，沿尺子画一条线，长度与第一步输入的现实长度相同。\n"
+            "软件将自动计算缩放比例，使图片上的图形与现实尺寸 1:1 对应。"
         ) if FLUENT_AVAILABLE else QLabel(
-            "请拿一把现实尺子贴在屏幕上，画一条线。然后用下方滑块或滚轮调整缩放，"
-            "使第二条线（黄色）的屏幕长度等于第一条线（青色）的屏幕长度。\n"
-            "当两条线等长时，表示图片1:1对应现实尺寸。"
+            "请将现实尺子贴到屏幕上，沿尺子画一条线，长度与第一步输入的现实长度相同。\n"
+            "软件将自动计算缩放比例，使图片上的图形与现实尺寸 1:1 对应。"
         )
         guide.setWordWrap(True)
         self.layout_main.addWidget(guide)
 
-        self.status_label = CaptionLabel("请在上方画第二条线") if FLUENT_AVAILABLE else QLabel("请在上方画第二条线")
+        self.status_label = CaptionLabel("请在上方沿尺子画第二条线") if FLUENT_AVAILABLE else QLabel("请在上方沿尺子画第二条线")
         self.layout_main.addWidget(self.status_label)
 
         self.compare_label = BodyLabel("") if FLUENT_AVAILABLE else QLabel("")
         self.compare_label.setWordWrap(True)
         self.layout_main.addWidget(self.compare_label)
 
-        # 缩放滑块
-        slider_row = QHBoxLayout()
-        slider_lbl = BodyLabel("缩放调整：") if FLUENT_AVAILABLE else QLabel("缩放调整：")
-        self.zoom_slider = Slider(Qt.Horizontal) if FLUENT_AVAILABLE else QSlider(Qt.Horizontal)
-        self.zoom_slider.setRange(1, 5000)
-        self.zoom_slider.setValue(100)
-        self.zoom_slider.setEnabled(False)
-        self.zoom_slider.valueChanged.connect(self._on_slider_changed)
-        slider_row.addWidget(slider_lbl)
-        slider_row.addWidget(self.zoom_slider, 1)
-        self.layout_main.addLayout(slider_row)
-
         self.layout_main.addStretch()
-
-    def _on_slider_changed(self, value: int):
-        if hasattr(self, "_canvas") and self._canvas:
-            new_scale = value / 100.0
-            self._canvas.scale = new_scale
-            self._update_compare()
 
     def set_canvas(self, canvas: ImageCanvas):
         self._canvas = canvas
-        self.zoom_slider.setValue(int(canvas.scale * 100))
-        self.zoom_slider.setEnabled(True)
 
     def set_line2(self, line: CalibrationLine):
         self._line2 = line
-        self.status_label.setText("✅ 已画第二条线，请用滑块调整缩放到等长。")
-        self.zoom_slider.setEnabled(True)
         self._update_compare()
 
     def _update_compare(self):
@@ -202,29 +178,29 @@ class DrawLinePage2(WizardPage):
             return
         len1 = self._line1.length_screen_px(self._canvas.scale)
         len2 = self._line2.length_screen_px(self._canvas.scale)
-        diff = abs(len1 - len2)
-        pct = (diff / max(len1, 1)) * 100
-        if diff < 1.0:
-            text = f"✅ 线1: {len1:.1f}px  线2: {len2:.1f}px  差异: {diff:.1f}px (已等长!)"
+        self.status_label.setText("✅ 线已画好，点击「下一步」自动对齐。")
+
+        # 计算自动对齐后的缩放比
+        if self._line1.length_px() > 0:
+            target_scale = (self._line2.length_px() / self._line1.length_px()) * self._canvas.scale
+            scale_pct = target_scale / self._canvas.scale * 100
+            text = (
+                f"线1(图片): {len1:.1f}px → {self._line1_real_mm:.1f}mm（现实）\n"
+                f"线2(屏幕): {len2:.1f}px → {self._line1_real_mm:.1f}mm（现实）\n"
+                f"自动缩放: {scale_pct:.0f}%（即 {target_scale*100:.1f}% 原始尺寸）"
+            )
         else:
-            text = f"线1: {len1:.1f}px  线2: {len2:.1f}px  差异: {diff:.1f}px ({pct:.1f}%)"
+            text = f"线1(图片): {len1:.1f}px  线2(屏幕): {len2:.1f}px"
         self.compare_label.setText(text)
 
-    def set_line1(self, line1: CalibrationLine):
+    def set_line1_and_mm(self, line1: CalibrationLine, real_mm: float):
         self._line1 = line1
-
-    def is_equal(self) -> bool:
-        if not hasattr(self, "_line2") or not hasattr(self, "_line1") or not self._canvas:
-            return False
-        len1 = self._line1.length_screen_px(self._canvas.scale)
-        len2 = self._line2.length_screen_px(self._canvas.scale)
-        return abs(len1 - len2) < 2.0
+        self._line1_real_mm = real_mm
 
     def reset(self):
         self._line2 = None
-        self.status_label.setText("请在上方画第二条线")
+        self.status_label.setText("请在上方沿尺子画第二条线")
         self.compare_label.setText("")
-        self.zoom_slider.setEnabled(False)
 
 
 class ResultPage(WizardPage):
@@ -349,9 +325,7 @@ class CalibrationWizard(QWidget):
 
     def _on_view_changed(self):
         if self.stacked.currentIndex() == self.STEP_LINE2:
-            self.page_line2.set_canvas(self.canvas)
             self.page_line2._update_compare()
-            self.page_line2.zoom_slider.setValue(int(self.canvas.scale * 100))
 
     def _go_to_step(self, step: int):
         self.stacked.setCurrentIndex(step)
@@ -384,11 +358,11 @@ class CalibrationWizard(QWidget):
             self.step_indicator.setText("校准向导 · 1 / 2 · 画第一条线")
         elif step == self.STEP_LINE2:
             self.canvas.mode = ImageCanvas.MODE_DRAW
-            self.canvas.hint_text = "👆 步骤2：用尺子量屏幕画线，然后缩放到等长"
+            self.canvas.hint_text = "👆 步骤2：用尺子贴屏幕，画第二条线"
             if self._line1:
                 self.canvas.set_calibration_lines([self._line1])
             self.page_line2.reset()
-            self.page_line2.set_line1(self._line1)
+            self.page_line2.set_line1_and_mm(self._line1, self._line1_real_mm)
             self.page_line2.set_canvas(self.canvas)
             self.btn_prev.show()
             self.btn_next.show()
@@ -397,7 +371,7 @@ class CalibrationWizard(QWidget):
             self.btn_finish.hide()
             self.btn_redraw.show()
             self.btn_redraw.setEnabled(False)
-            self.step_indicator.setText("校准向导 · 2 / 2 · 画第二条线并缩放")
+            self.step_indicator.setText("校准向导 · 2 / 2 · 画第二条线")
         elif step == self.STEP_RESULT:
             self.canvas.mode = ImageCanvas.MODE_VIEW
             self.canvas.hint_text = ""
@@ -475,16 +449,14 @@ class CalibrationWizard(QWidget):
     def _compute_result(self):
         """计算校准结果。
 
-        第一步得到 mm/px（图片像素→现实长度）。
-        第二步通过缩放到等长，此时屏幕上1mm对应的像素数 = screen_ppmm，
-        由于线1和线2等长（屏幕像素），且线1代表 line1_real_mm mm，
-        所以 screen_ppmm = line1屏幕像素 / line1_real_mm。
+        第一步: image_mm_per_px = 现实 mm / 图片像素
+        第二步: screen_ppmm = 线2屏幕像素 / 现实 mm（线2贴尺子画的）
+        screen_dpi = screen_ppmm * 25.4
         """
         if self._line1 and self._line1_real_mm > 0:
             self._image_mm_per_px = self._line1_real_mm / self._line1.length_px()
         if self._line1 and self._line2 and self._line1_real_mm > 0:
-            # 两条线屏幕等长
-            screen_px = self._line1.length_screen_px(self.canvas.scale)
+            screen_px = self._line2.length_screen_px(self.canvas.scale)
             screen_ppmm = screen_px / self._line1_real_mm
             self._screen_dpi = screen_ppmm * 25.4
 

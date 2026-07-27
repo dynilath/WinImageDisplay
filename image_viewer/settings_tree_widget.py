@@ -67,11 +67,6 @@ class SettingsTreeWidget(QWidget):
         self.btn_add_group.clicked.connect(self._on_add_group)
         title_layout.addWidget(self.btn_add_group)
 
-        # 保存当前设置按钮
-        self.btn_save_current = PushButton("保存当前") if FLUENT_AVAILABLE else PushButton("保存当前")
-        self.btn_save_current.clicked.connect(self._on_save_current)
-        title_layout.addWidget(self.btn_save_current)
-
         layout.addLayout(title_layout)
 
         # 树
@@ -89,14 +84,14 @@ class SettingsTreeWidget(QWidget):
     # 刷新树
     # ============================================================
     def refresh_tree(self):
-        """根据 SettingsManager 重建树。"""
+        """根据 SettingsManager 重建树（不显示根节点）。"""
         self.tree.clear()
-        root_item = QTreeWidgetItem([self.sm.root.name])
-        root_item.setData(0, ROLE_KIND, KIND_GROUP)
-        root_item.setData(0, ROLE_GROUP, self.sm.root)
-        self.tree.addTopLevelItem(root_item)
-        self._populate_group(root_item, self.sm.root)
-        root_item.setExpanded(True)
+        self._populate_group(self.tree.invisibleRootItem(), self.sm.root)
+        # 展开所有顶级节点
+        for i in range(self.tree.topLevelItemCount()):
+            item = self.tree.topLevelItem(i)
+            if item:
+                item.setExpanded(True)
 
     def _populate_group(self, parent_item: QTreeWidgetItem, group: SettingsGroup):
         for sub in group.groups:
@@ -126,21 +121,6 @@ class SettingsTreeWidget(QWidget):
         if ok and name.strip():
             self.sm.add_group(parent_group, name.strip())
             self.refresh_tree()
-
-    def _on_save_current(self):
-        """保存当前视图设置（由主窗口提供数据）。"""
-        # 主窗口会连接这个信号或重写此方法
-        pass
-
-    def set_save_callback(self, callback):
-        """设置保存当前设置的回调函数。"""
-        self._save_callback = callback
-        self.btn_save_current.clicked.disconnect()
-        self.btn_save_current.clicked.connect(self._do_save_current)
-
-    def _do_save_current(self):
-        if hasattr(self, "_save_callback"):
-            self._save_callback()
 
     # ============================================================
     # 双击恢复

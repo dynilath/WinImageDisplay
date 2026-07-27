@@ -47,6 +47,8 @@ class ImageCanvas(QWidget):
 
     line_drawn = pyqtSignal(object)
     view_changed = pyqtSignal()
+    # 信号: 拖入了 PDF 文件，需要父级弹窗选择页码
+    pdf_dropped = pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -220,17 +222,31 @@ class ImageCanvas(QWidget):
 
     def rotate_left(self):
         if not self._lock_rotation:
-            self._rotation -= 90
-            self._fit_to_window()
-            self.update()
-            self.view_changed.emit()
+            self._rotate_around_center(-90)
 
     def rotate_right(self):
         if not self._lock_rotation:
-            self._rotation += 90
-            self._fit_to_window()
-            self.update()
-            self.view_changed.emit()
+            self._rotate_around_center(90)
+
+    def _rotate_around_center(self, delta_deg: float):
+        """旋转图片，同时调整偏移使窗口中心对应的图片内容点不变。"""
+        w, h = self.width(), self.height()
+        cx, cy = w / 2.0, h / 2.0
+        # 窗口中心相对 offset 的向量
+        dx = cx - self._offset.x()
+        dy = cy - self._offset.y()
+        # Qt 屏幕坐标 Y 轴向下，rotate(θ) 为顺时针旋转
+        rad = math.radians(delta_deg)
+        c = math.cos(rad)
+        s = math.sin(rad)
+        # 顺时针旋转向量 (dx, dy)
+        nx = dx * c + dy * s
+        ny = -dx * s + dy * c
+        # 新 offset: 窗口中心 − 旋转后的向量
+        self._offset = QPointF(cx - nx, cy - ny)
+        self._rotation += delta_deg
+        self.update()
+        self.view_changed.emit()
 
     # ============================================================
     # 坐标转换
@@ -459,5 +475,8 @@ class ImageCanvas(QWidget):
         urls = event.mimeData().urls()
         if urls:
             path = urls[0].toLocalFile()
-            if path.lower().endswith((".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tiff", ".webp")):
+            ext = path.lower()
+            if ext.endswith((".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tiff", ".webp")):
                 self.load_image(path)
+            elif ext.endswith(".pdf"):
+                self.pdf_dropped.emit(path)

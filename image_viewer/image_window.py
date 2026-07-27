@@ -1,11 +1,11 @@
 """独立图片窗口：可多开，支持全屏，全屏时控制变为自动隐藏抽屉。"""
 
 import os
-import json
+import math
 from typing import Optional
 
-from PyQt5.QtCore import Qt, QPoint, QPointF, QSize, QTimer, pyqtSignal, QPropertyAnimation, QRect, QRectF, QEasingCurve
-from PyQt5.QtGui import QIcon, QFont, QCursor, QPixmap
+from PyQt5.QtCore import Qt, QPoint, QPointF, QSize, QTimer, pyqtSignal, QRectF
+from PyQt5.QtGui import QIcon, QFont, QCursor, QPixmap, QPainter, QColor, QPainterPath, QPen
 from PyQt5.QtWidgets import (
     QMainWindow,
     QWidget,
@@ -18,6 +18,9 @@ from PyQt5.QtWidgets import (
     QMessageBox,
     QApplication,
     QGraphicsOpacityEffect,
+    QDoubleSpinBox,
+    QPushButton,
+    QSizePolicy,
 )
 
 try:
@@ -38,8 +41,8 @@ except ImportError:
     from PyQt5.QtWidgets import QPushButton as PushButton, QPushButton as PrimaryPushButton
     from PyQt5.QtWidgets import QPushButton as ToggleButton, QPushButton as ToolButton
 
-from .image_canvas import ImageCanvas
-from .calibration_wizard import CalibrationWizard
+from .image_canvas import ImageCanvas, CalibrationLine
+from .pdf_selector import PdfPageSelector
 
 
 class DrawerWidget(QWidget):
@@ -93,6 +96,219 @@ class DrawerWidget(QWidget):
         super().leaveEvent(event)
 
 
+class CalibrationOverlay(QWidget):
+    """半透明悬浮校准面板，浮在画布角落，显示当前步骤与操作。"""
+
+    # 信号：步骤1确认 (real_mm), 步骤2完成, 取消, 重画当前步骤线
+    step1_confirmed = pyqtSignal(float)
+    step2_finished = pyqtSignal()
+    cancelled = pyqtSignal()
+    redraw_requested = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, False)
+        self.setFixedSize(280, 200)
+        self.setStyleSheet("background: transparent;")
+
+        self._step = 0   # 0=初始, 1=步骤1, 2=步骤2
+        self._line1_px: float = 0.0
+        self._line1_drawn: bool = False
+        self._line2_drawn: bool = False
+
+        self._build_ui()
+
+    def _build_ui(self):
+        # 背景
+        self._bg = QWidget(self)
+        self._bg.setGeometry(0, 0, self.width(), self.height())
+        self._bg.setStyleSheet("""
+            QWidget#calibBg {
+                background: rgba(30, 30, 30, 220);
+                border-radius: 12px;
+                border: 1px solid rgba(255,255,255,0.12);
+            }
+        """)
+        self._bg.setObjectName("calibBg")
+
+        layout = QVBoxLayout(self._bg)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(8)
+
+        # 标题行
+        self._title = QLabel("🎯 校准 · 步骤 1/2")
+        f = QFont()
+        f.setPointSize(11)
+        f.setBold(True)
+        self._title.setFont(f)
+        self._title.setStyleSheet("color: #ffffff; background: transparent;")
+        layout.addWidget(self._title)
+
+        # 描述
+        self._desc = QLabel("在图片上画一条线，标记已知现实长度。")
+        self._desc.setWordWrap(True)
+        self._desc.setStyleSheet("color: #cccccc; background: transparent; font-size: 10pt;")
+        layout.addWidget(self._desc)
+
+        # 信息行
+        self._info = QLabel("")
+        self._info.setStyleSheet("color: #88bbff; background: transparent; font-size: 9pt;")
+        layout.addWidget(self._info)
+
+        # 现实长度输入（步骤1）
+        mm_row = QHBoxLayout()
+        mm_row.setSpacing(6)
+        mm_lbl = QLabel("现实长度：")
+        mm_lbl.setStyleSheet("color: #cccccc; background: transparent;")
+        self._mm_spin = QDoubleSpinBox()
+        self._mm_spin.setRange(0.1, 999999.0)
+        self._mm_spin.setDecimals(1)
+        self._mm_spin.setSuffix(" mm")
+        self._mm_spin.setValue(25.0)
+        self._mm_spin.setEnabled(False)
+        self._mm_spin.setStyleSheet("""
+            QDoubleSpinBox {
+                background: rgba(255,255,255,0.08);
+                border: 1px solid rgba(255,255,255,0.2);
+                border-radius: 4px;
+                padding: 3px;
+                color: #ffffff;
+            }
+            QDoubleSpinBox:disabled {
+                color: #666666;
+                border-color: rgba(255,255,255,0.08);
+            }
+        """)
+        mm_row.addWidget(mm_lbl)
+        mm_row.addWidget(self._mm_spin, 1)
+        layout.addLayout(mm_row)
+
+        # 按钮行
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+
+        self._btn_redraw = QPushButton("重画")
+        self._btn_redraw.setFixedHeight(28)
+        self._btn_redraw.setStyleSheet(self._btn_style())
+        self._btn_redraw.clicked.connect(self._on_redraw)
+        self._btn_redraw.setEnabled(False)
+        btn_row.addWidget(self._btn_redraw)
+
+        btn_row.addStretch()
+
+        self._btn_cancel = QPushButton("取消")
+        self._btn_cancel.setFixedHeight(28)
+        self._btn_cancel.setStyleSheet(self._btn_style())
+        self._btn_cancel.clicked.connect(lambda: self.cancelled.emit())
+        btn_row.addWidget(self._btn_cancel)
+
+        self._btn_action = QPushButton("下一步")
+        self._btn_action.setFixedHeight(28)
+        self._btn_action.setStyleSheet(self._btn_primary_style())
+        self._btn_action.clicked.connect(self._on_action)
+        self._btn_action.setEnabled(False)
+        btn_row.addWidget(self._btn_action)
+
+        layout.addLayout(btn_row)
+
+    def _btn_style(self):
+        return """
+            QPushButton {
+                background: rgba(255,255,255,0.10);
+                color: #cccccc;
+                border: 1px solid rgba(255,255,255,0.15);
+                border-radius: 5px;
+                padding: 2px 12px;
+            }
+            QPushButton:hover {
+                background: rgba(255,255,255,0.18);
+            }
+            QPushButton:pressed {
+                background: rgba(255,255,255,0.25);
+            }
+            QPushButton:disabled {
+                color: #555555;
+                background: rgba(255,255,255,0.04);
+                border-color: rgba(255,255,255,0.06);
+            }
+        """
+
+    def _btn_primary_style(self):
+        return """
+            QPushButton {
+                background: #0078D4;
+                color: #ffffff;
+                border: none;
+                border-radius: 5px;
+                padding: 2px 14px;
+            }
+            QPushButton:hover {
+                background: #1a8ae8;
+            }
+            QPushButton:pressed {
+                background: #0060b0;
+            }
+            QPushButton:disabled {
+                background: #3a3a3a;
+                color: #555555;
+            }
+        """
+
+    # ---- 公开接口 ----
+
+    def set_step1(self):
+        self._step = 1
+        self._line1_drawn = False
+        self._line2_drawn = False
+        self._title.setText("🎯 校准 · 步骤 1/2")
+        self._desc.setText("在图片上画一条线，标记已知现实长度（如地图上5格=25mm）。")
+        self._info.setText("")
+        self._mm_spin.setEnabled(False)
+        self._btn_redraw.setEnabled(False)
+        self._btn_action.setText("下一步")
+        self._btn_action.setEnabled(False)
+
+    def set_line1_drawn(self, line_px: float):
+        self._line1_drawn = True
+        self._line1_px = line_px
+        self._mm_spin.setEnabled(True)
+        self._btn_action.setEnabled(True)
+        self._btn_redraw.setEnabled(True)
+        self._info.setText(f"线长: {line_px:.1f} 图片像素")
+        self._desc.setText("输入这条线代表的现实长度，然后点「下一步」。")
+
+    def set_step2(self, real_mm: float, line1_screen_px: float):
+        self._step = 2
+        self._line2_drawn = False
+        self._title.setText("🎯 校准 · 步骤 2/2")
+        self._desc.setText("把尺子贴屏幕上，画一条与步骤1等长的线（与尺子上刻度对齐）。")
+        self._info.setText(f"上一步: {line1_screen_px:.1f}px = {real_mm:.1f}mm")
+        self._mm_spin.setEnabled(False)
+        self._btn_redraw.setEnabled(False)
+        self._btn_action.setText("完成")
+        self._btn_action.setEnabled(False)
+
+    def set_line2_drawn(self, line2_screen_px: float):
+        self._line2_drawn = True
+        self._btn_action.setEnabled(True)
+        self._btn_redraw.setEnabled(True)
+        self._info.setText(f"线2屏幕长度: {line2_screen_px:.1f}px  ✅ 画好，点击「完成」自动对齐。")
+
+    def get_real_mm(self) -> float:
+        return self._mm_spin.value()
+
+    # ---- 内部事件 ----
+
+    def _on_redraw(self):
+        self.redraw_requested.emit()
+
+    def _on_action(self):
+        if self._step == 1 and self._line1_drawn:
+            self.step1_confirmed.emit(self._mm_spin.value())
+        elif self._step == 2 and self._line2_drawn:
+            self.step2_finished.emit()
+
+
 class ImageWindow(QMainWindow):
     """独立图片显示窗口，可多开。"""
 
@@ -109,7 +325,13 @@ class ImageWindow(QMainWindow):
         self._image_mm_per_px: float = 0.0
         self._screen_dpi: float = 0.0
         self._calibrated: bool = False
-        self._wizard: Optional[CalibrationWizard] = None
+
+        # 内嵌校准状态
+        self._calib_active: bool = False
+        self._calib_step: int = 0
+        self._calib_line1 = None
+        self._calib_line2 = None
+        self._calib_real_mm: float = 0.0
 
         self._is_fullscreen: bool = False
         self._pre_fullscreen_geometry = None
@@ -137,13 +359,15 @@ class ImageWindow(QMainWindow):
         self.toolbar.setIconSize(QSize(18, 18))
         self.toolbar.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
 
-        self.action_open = QAction("📂 打开", self)
+        # --- 文件操作 ---
+        self.action_open = QAction("📂 打开资源文件", self)
         self.action_open.setShortcut("Ctrl+O")
         self.action_open.triggered.connect(self._on_open_image)
         self.toolbar.addAction(self.action_open)
 
         self.toolbar.addSeparator()
 
+        # --- 旋转 ---
         self.action_rotate_left = QAction("↺ 左转", self)
         self.action_rotate_left.setToolTip("向左旋转 90°")
         self.action_rotate_left.triggered.connect(self._on_rotate_left)
@@ -156,43 +380,35 @@ class ImageWindow(QMainWindow):
 
         self.toolbar.addSeparator()
 
-        self.action_lock_zoom = QAction("🔒 缩放", self)
+        # --- 锁定 ---
+        self.action_lock_zoom = QAction("🔒 锁定缩放", self)
         self.action_lock_zoom.setCheckable(True)
         self.action_lock_zoom.triggered.connect(self._on_lock_zoom)
         self.toolbar.addAction(self.action_lock_zoom)
 
-        self.action_lock_pan = QAction("🔒 拖动", self)
+        self.action_lock_pan = QAction("🔒 锁定拖动", self)
         self.action_lock_pan.setCheckable(True)
         self.action_lock_pan.triggered.connect(self._on_lock_pan)
         self.toolbar.addAction(self.action_lock_pan)
 
-        self.action_lock_rot = QAction("🔒 旋转", self)
+        self.action_lock_rot = QAction("🔒 锁定旋转", self)
         self.action_lock_rot.setCheckable(True)
         self.action_lock_rot.triggered.connect(self._on_lock_rot)
         self.toolbar.addAction(self.action_lock_rot)
 
         self.toolbar.addSeparator()
 
-        self.action_real_1to1 = QAction("📏 物理1:1", self)
-        self.action_real_1to1.setToolTip("重置到校准结果，让屏幕显示尺寸等于现实物理尺寸")
+        # --- 校准 ---
+        self.action_real_1to1 = QAction("📏 重置到上次校准", self)
+        self.action_real_1to1.setToolTip("按上次校准结果缩放到物理尺寸 1:1")
         self.action_real_1to1.triggered.connect(self._on_real_1to1)
+        self.action_real_1to1.setEnabled(False)
         self.toolbar.addAction(self.action_real_1to1)
 
         self.action_calibrate = QAction("🎯 校准", self)
         self.action_calibrate.setShortcut("Ctrl+K")
         self.action_calibrate.triggered.connect(self._on_open_calibrator)
         self.toolbar.addAction(self.action_calibrate)
-
-        self.toolbar.addSeparator()
-
-        self.action_save_config = QAction("💾 保存配置", self)
-        self.action_save_config.setShortcut("Ctrl+S")
-        self.action_save_config.triggered.connect(self._on_save_config)
-        self.toolbar.addAction(self.action_save_config)
-
-        self.action_open_config = QAction("📁 打开配置", self)
-        self.action_open_config.triggered.connect(self._on_open_config)
-        self.toolbar.addAction(self.action_open_config)
 
         self.toolbar.addSeparator()
 
@@ -211,7 +427,7 @@ class ImageWindow(QMainWindow):
         btn_open = ToolButton() if FLUENT_AVAILABLE else PushButton("打开")
         if FLUENT_AVAILABLE:
             btn_open.setIcon(FIF.FOLDER)
-        btn_open.setToolTip("打开图片")
+        btn_open.setToolTip("打开图片/PDF资源文件")
         btn_open.clicked.connect(self._on_open_image)
         drawer_layout.addWidget(btn_open)
 
@@ -229,24 +445,25 @@ class ImageWindow(QMainWindow):
         btn_rot_r.clicked.connect(self._on_rotate_right)
         drawer_layout.addWidget(btn_rot_r)
 
-        self.tb_lock_zoom = ToggleButton("缩放锁") if FLUENT_AVAILABLE else ToggleButton("缩放锁")
+        self.tb_lock_zoom = ToggleButton("锁定缩放") if FLUENT_AVAILABLE else ToggleButton("锁定缩放")
         self.tb_lock_zoom.clicked.connect(self._on_lock_zoom)
         drawer_layout.addWidget(self.tb_lock_zoom)
 
-        self.tb_lock_pan = ToggleButton("拖动锁") if FLUENT_AVAILABLE else ToggleButton("拖动锁")
+        self.tb_lock_pan = ToggleButton("锁定拖动") if FLUENT_AVAILABLE else ToggleButton("锁定拖动")
         self.tb_lock_pan.clicked.connect(self._on_lock_pan)
         drawer_layout.addWidget(self.tb_lock_pan)
 
-        self.tb_lock_rot = ToggleButton("旋转锁") if FLUENT_AVAILABLE else ToggleButton("旋转锁")
+        self.tb_lock_rot = ToggleButton("锁定旋转") if FLUENT_AVAILABLE else ToggleButton("锁定旋转")
         self.tb_lock_rot.clicked.connect(self._on_lock_rot)
         drawer_layout.addWidget(self.tb_lock_rot)
 
-        btn_1to1 = ToolButton() if FLUENT_AVAILABLE else PushButton("1:1")
+        self.btn_1to1 = ToolButton() if FLUENT_AVAILABLE else PushButton("1:1")
         if FLUENT_AVAILABLE:
-            btn_1to1.setIcon(FIF.ZOOM)
-        btn_1to1.setToolTip("物理1:1")
-        btn_1to1.clicked.connect(self._on_real_1to1)
-        drawer_layout.addWidget(btn_1to1)
+            self.btn_1to1.setIcon(FIF.ZOOM)
+        self.btn_1to1.setToolTip("重置到上次校准（若未校准则不可用）")
+        self.btn_1to1.clicked.connect(self._on_real_1to1)
+        self.btn_1to1.setEnabled(False)
+        drawer_layout.addWidget(self.btn_1to1)
 
         btn_calib = ToolButton() if FLUENT_AVAILABLE else PushButton("校准")
         if FLUENT_AVAILABLE:
@@ -264,19 +481,53 @@ class ImageWindow(QMainWindow):
         btn_exit_fs.clicked.connect(self._toggle_fullscreen)
         drawer_layout.addWidget(btn_exit_fs)
 
+        # 校准悬浮面板（初始隐藏）
+        self.calib_overlay = CalibrationOverlay(self.canvas)
+        self.calib_overlay.hide()
+        self._position_overlay()
+
+    def _position_overlay(self):
+        """将校准悬浮面板放在画布右下角。"""
+        ow = self.calib_overlay.width()
+        oh = self.calib_overlay.height()
+        cw = self.canvas.width()
+        ch = self.canvas.height()
+        self.calib_overlay.setGeometry(cw - ow - 16, ch - oh - 16, ow, oh)
+
     def _connect_signals(self):
         self.canvas.view_changed.connect(self._update_status)
+        self.canvas.pdf_dropped.connect(self._open_file)
         self.canvas.installEventFilter(self)
         self.canvas.setMouseTracking(True)
+        # 校准 overlay 信号
+        self.canvas.line_drawn.connect(self._on_calib_line_drawn)
+        self.calib_overlay.step1_confirmed.connect(self._on_calib_step1_confirmed)
+        self.calib_overlay.step2_finished.connect(self._on_calib_step2_finished)
+        self.calib_overlay.cancelled.connect(self._on_calib_cancel)
+        self.calib_overlay.redraw_requested.connect(self._on_calib_redraw)
 
     def _on_open_image(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "打开图片", "",
-            "图片文件 (*.png *.jpg *.jpeg *.bmp *.gif *.tiff *.webp);;所有文件 (*.*)",
+            self, "打开图片或PDF", "",
+            "图片与PDF (*.png *.jpg *.jpeg *.bmp *.gif *.tiff *.webp *.pdf);;图片文件 (*.png *.jpg *.jpeg *.bmp *.gif *.tiff *.webp);;PDF文件 (*.pdf);;所有文件 (*.*)",
         )
         if path:
+            self._open_file(path)
+
+    def _open_file(self, path: str):
+        """统一文件打开入口：图片直接加载，PDF 弹出页面选择器。"""
+        ext = os.path.splitext(path)[1].lower()
+        if ext == ".pdf":
+            dlg = PdfPageSelector(path, parent=self)
+            if dlg.exec_() == PdfPageSelector.Accepted and dlg.selected_pixmap is not None:
+                self.canvas.load_pixmap(dlg.selected_pixmap)
+                self.canvas.set_image_path(path)
+                self.setWindowTitle(f"图片窗口 #{self.window_id} - {os.path.basename(path)}")
+                self._update_status()
+        else:
             if self.canvas.load_image(path):
                 self.setWindowTitle(f"图片窗口 #{self.window_id} - {os.path.basename(path)}")
+                self._update_status()
 
     def _on_rotate_left(self):
         self.canvas.rotate_left()
@@ -292,8 +543,10 @@ class ImageWindow(QMainWindow):
         self.action_lock_zoom.setChecked(checked)
         if checked:
             self.canvas.setCursor(Qt.ForbiddenCursor)
+            self.action_lock_zoom.setText("🔓 解锁缩放")
         else:
             self.canvas.setCursor(Qt.ArrowCursor)
+            self.action_lock_zoom.setText("🔒 锁定缩放")
         self._update_status()
 
     def _on_lock_pan(self, checked=None):
@@ -302,6 +555,10 @@ class ImageWindow(QMainWindow):
         self.canvas.lock_pan = checked
         self.tb_lock_pan.setChecked(checked)
         self.action_lock_pan.setChecked(checked)
+        if checked:
+            self.action_lock_pan.setText("🔓 解锁拖动")
+        else:
+            self.action_lock_pan.setText("🔒 锁定拖动")
         self._update_status()
 
     def _on_lock_rot(self, checked=None):
@@ -310,11 +567,14 @@ class ImageWindow(QMainWindow):
         self.canvas.lock_rotation = checked
         self.tb_lock_rot.setChecked(checked)
         self.action_lock_rot.setChecked(checked)
+        if checked:
+            self.action_lock_rot.setText("🔓 解锁旋转")
+        else:
+            self.action_lock_rot.setText("🔒 锁定旋转")
         self._update_status()
 
     def _on_real_1to1(self):
         if not self._calibrated or self._image_mm_per_px <= 0 or self._screen_dpi <= 0:
-            QMessageBox.information(self, "提示", "请先完成校准向导后再使用「物理1:1」功能。")
             return
         if not self.canvas.has_image:
             return
@@ -322,83 +582,111 @@ class ImageWindow(QMainWindow):
         target_scale = screen_ppmm * self._image_mm_per_px
         if target_scale > 0:
             self.canvas.scale = target_scale
-            w, h = self.canvas.width(), self.canvas.height()
-            self.canvas.offset = QPointF(w / 2.0, h / 2.0)
             self.canvas.update()
 
+    # ============================================================
+    # 内嵌校准流程
+    # ============================================================
     def _on_open_calibrator(self):
+        """启动内嵌校准：切换到画线模式，显示悬浮面板。"""
         if not self.canvas.has_image:
             QMessageBox.information(self, "提示", "请先打开一张图片再进行校准。")
             return
-        self._wizard = CalibrationWizard(
-            image_path=self.canvas.image_path,
-            scale=self.canvas.scale,
-            offset_x=self.canvas.offset.x(),
-            offset_y=self.canvas.offset.y(),
-            rotation=self.canvas.rotation,
-            parent=self,
-        )
-        self._wizard.calibration_done.connect(self._on_calibration_done)
-        self._wizard.show()
+        self._calib_active = True
+        self._calib_step = 1
+        self._calib_line1 = None
+        self._calib_line2 = None
+        self._calib_real_mm = 0.0
+        self.canvas.mode = ImageCanvas.MODE_DRAW
+        self.canvas.clear_calibration_lines()
+        self.calib_overlay.set_step1()
+        self._position_overlay()
+        self.calib_overlay.show()
+        self.calib_overlay.raise_()
+
+    def _on_calib_line_drawn(self, line: CalibrationLine):
+        """画布上画完一条线，根据当前校准步骤处理。"""
+        if not self._calib_active:
+            return
+        if self._calib_step == 1:
+            self._calib_line1 = line
+            self.canvas.set_calibration_lines([line])
+            self.calib_overlay.set_line1_drawn(line.length_px())
+        elif self._calib_step == 2:
+            self._calib_line2 = line
+            lines = [l for l in [self._calib_line1, line] if l is not None]
+            self.canvas.set_calibration_lines(lines)
+            self.calib_overlay.set_line2_drawn(line.length_screen_px(self.canvas.scale))
+
+    def _on_calib_step1_confirmed(self, real_mm: float):
+        """步骤1确认：进入步骤2。"""
+        self._calib_real_mm = real_mm
+        self._calib_step = 2
+        self._calib_line2 = None
+        if self._calib_line1:
+            self.canvas.set_calibration_lines([self._calib_line1])
+            line1_screen = self._calib_line1.length_screen_px(self.canvas.scale)
+        else:
+            line1_screen = 0.0
+        self.calib_overlay.set_step2(real_mm, line1_screen)
+        self._position_overlay()
+        self.calib_overlay.raise_()
+
+    def _on_calib_step2_finished(self):
+        """步骤2完成：计算校准结果。"""
+        self._calib_active = False
+        self._calib_step = 0
+        self.canvas.mode = ImageCanvas.MODE_VIEW
+        self.canvas.clear_calibration_lines()
+        self.calib_overlay.hide()
+
+        # 计算结果
+        if not self._calib_line1 or not self._calib_line2 or self._calib_real_mm <= 0:
+            return
+
+        # image_mm_per_px: 图片像素 → 现实 mm
+        image_mm_per_px = self._calib_real_mm / self._calib_line1.length_px()
+        # screen_ppmm: 线2（贴尺子画的）的屏幕像素 / 现实 mm
+        screen_px = self._calib_line2.length_screen_px(self.canvas.scale)
+        screen_ppmm = screen_px / self._calib_real_mm
+        screen_dpi = screen_ppmm * 25.4
+
+        self._on_calibration_done(image_mm_per_px, screen_dpi)
+
+    def _on_calib_cancel(self):
+        """取消校准。"""
+        self._calib_active = False
+        self._calib_step = 0
+        self.canvas.mode = ImageCanvas.MODE_VIEW
+        self.canvas.clear_calibration_lines()
+        self.calib_overlay.hide()
+
+    def _on_calib_redraw(self):
+        """重画当前步骤的线。"""
+        if self._calib_step == 1:
+            self._calib_line1 = None
+            self.canvas.clear_calibration_lines()
+            self.calib_overlay.set_step1()
+            self._position_overlay()
+            self.calib_overlay.raise_()
+        elif self._calib_step == 2:
+            self._calib_line2 = None
+            if self._calib_line1:
+                self.canvas.set_calibration_lines([self._calib_line1])
+            self.calib_overlay.set_step2(self._calib_real_mm,
+                self._calib_line1.length_screen_px(self.canvas.scale) if self._calib_line1 else 0.0)
+            self._position_overlay()
+            self.calib_overlay.raise_()
 
     def _on_calibration_done(self, mm_per_px: float, screen_dpi: float):
         self._image_mm_per_px = mm_per_px
         self._screen_dpi = screen_dpi
         self._calibrated = mm_per_px > 0 and screen_dpi > 0
+        self.action_real_1to1.setEnabled(self._calibrated)
+        self.btn_1to1.setEnabled(self._calibrated)
+        self._auto_save_to_manager()
         if self._calibrated:
             self._on_real_1to1()
-
-    def _on_save_config(self):
-        if not self.canvas.has_image:
-            QMessageBox.information(self, "提示", "请先打开一张图片。")
-            return
-        default_name = os.path.basename(self.canvas.image_path or "配置") + ".json"
-        path, _ = QFileDialog.getSaveFileName(
-            self, "保存配置", default_name, "配置文件 (*.json)"
-        )
-        if not path:
-            return
-        data = self.get_current_settings()
-        try:
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-            if FLUENT_AVAILABLE:
-                InfoBar.success(title="成功", content=f"配置已保存到 {os.path.basename(path)}",
-                                parent=self, duration=2000, position=InfoBarPosition.TOP)
-            else:
-                QMessageBox.information(self, "成功", "配置已保存。")
-        except Exception as e:
-            QMessageBox.warning(self, "错误", f"保存失败：{e}")
-
-    def _on_open_config(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "打开配置", "", "配置文件 (*.json)"
-        )
-        if not path:
-            return
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            self.load_settings(
-                image_path=data.get("image_path", ""),
-                scale=data.get("scale", 1.0),
-                offset_x=data.get("offset_x", 0.0),
-                offset_y=data.get("offset_y", 0.0),
-                rotation=data.get("rotation", 0.0),
-                lock_zoom=data.get("lock_zoom", False),
-                lock_pan=data.get("lock_pan", False),
-                lock_rotation=data.get("lock_rotation", False),
-                image_mm_per_px=data.get("image_mm_per_px", 0.0),
-                screen_dpi=data.get("screen_dpi", 0.0),
-                calibrated=data.get("calibrated", False),
-            )
-            if FLUENT_AVAILABLE:
-                InfoBar.success(title="成功", content="配置已恢复",
-                                parent=self, duration=2000, position=InfoBarPosition.TOP)
-            else:
-                QMessageBox.information(self, "成功", "配置已恢复。")
-        except Exception as e:
-            QMessageBox.warning(self, "错误", f"打开配置失败：{e}")
 
     def _toggle_fullscreen(self):
         if not self._is_fullscreen:
@@ -432,6 +720,8 @@ class ImageWindow(QMainWindow):
         super().resizeEvent(event)
         if self._is_fullscreen:
             self._position_drawer()
+        if self._calib_active:
+            self._position_overlay()
 
     def mouseMoveEvent(self, event):
         if self._is_fullscreen:
@@ -443,14 +733,63 @@ class ImageWindow(QMainWindow):
         pass
 
     def closeEvent(self, event):
+        self._auto_save_to_manager()
         self.window_closed.emit(self)
         super().closeEvent(event)
+
+    def _auto_save_to_manager(self):
+        """如果当前有图片，自动将视图状态保存到 SettingsManager 的根下。"""
+        if not self.canvas.has_image or self.settings_manager is None:
+            return
+        s = self.get_current_settings()
+        name = os.path.basename(s["image_path"] or "未命名")
+        from .settings_manager import ViewSettings
+        item = ViewSettings(
+            name=name,
+            image_path=s["image_path"],
+            scale=s["scale"],
+            offset_x=s["offset_x"],
+            offset_y=s["offset_y"],
+            rotation=s["rotation"],
+            lock_zoom=s["lock_zoom"],
+            lock_pan=s["lock_pan"],
+            lock_rotation=s["lock_rotation"],
+            image_mm_per_px=s["image_mm_per_px"],
+            screen_dpi=s["screen_dpi"],
+            calibrated=s["calibrated"],
+        )
+        # 查找是否已有同名 (image_path) 的设置项，有则更新，无则新增
+        root = self.settings_manager.root
+        for existing in root.items:
+            if existing.image_path == s["image_path"]:
+                existing.name = item.name
+                existing.scale = item.scale
+                existing.offset_x = item.offset_x
+                existing.offset_y = item.offset_y
+                existing.rotation = item.rotation
+                existing.lock_zoom = item.lock_zoom
+                existing.lock_pan = item.lock_pan
+                existing.lock_rotation = item.lock_rotation
+                existing.image_mm_per_px = item.image_mm_per_px
+                existing.screen_dpi = item.screen_dpi
+                existing.calibrated = item.calibrated
+                self.settings_manager.save()
+                return
+        self.settings_manager.add_item(root, item)
 
     def load_settings(self, image_path: str, scale: float, offset_x: float, offset_y: float,
                       rotation: float, lock_zoom: bool, lock_pan: bool, lock_rotation: bool,
                       image_mm_per_px: float, screen_dpi: float, calibrated: bool):
         if image_path and os.path.exists(image_path):
-            self.canvas.load_image(image_path)
+            ext = os.path.splitext(image_path)[1].lower()
+            if ext == ".pdf":
+                # PDF: 渲染第一页为图片
+                pix = PdfPageSelector.render_page(image_path, page_index=0)
+                if pix is not None:
+                    self.canvas.load_pixmap(pix)
+                    self.canvas.set_image_path(image_path)
+            else:
+                self.canvas.load_image(image_path)
             self.canvas.rotation = rotation
             self.canvas.scale = scale
             self.canvas.offset = QPointF(offset_x, offset_y)
@@ -460,12 +799,17 @@ class ImageWindow(QMainWindow):
             self.action_lock_zoom.setChecked(lock_zoom)
             self.action_lock_pan.setChecked(lock_pan)
             self.action_lock_rot.setChecked(lock_rotation)
+            self.action_lock_zoom.setText("🔓 解锁缩放" if lock_zoom else "🔒 锁定缩放")
+            self.action_lock_pan.setText("🔓 解锁拖动" if lock_pan else "🔒 锁定拖动")
+            self.action_lock_rot.setText("🔓 解锁旋转" if lock_rotation else "🔒 锁定旋转")
             self.tb_lock_zoom.setChecked(lock_zoom)
             self.tb_lock_pan.setChecked(lock_pan)
             self.tb_lock_rot.setChecked(lock_rotation)
             self._image_mm_per_px = image_mm_per_px
             self._screen_dpi = screen_dpi
             self._calibrated = calibrated
+            self.action_real_1to1.setEnabled(calibrated)
+            self.btn_1to1.setEnabled(calibrated)
             if lock_zoom:
                 self.canvas.setCursor(Qt.ForbiddenCursor)
             self.canvas.update()
@@ -490,6 +834,8 @@ class ImageWindow(QMainWindow):
         if event.key() == Qt.Key_Escape:
             if self._is_fullscreen:
                 self._toggle_fullscreen()
+            elif self._calib_active:
+                self._on_calib_cancel()
             elif self.canvas.mode == ImageCanvas.MODE_DRAW:
                 self.canvas.mode = ImageCanvas.MODE_VIEW
         super().keyPressEvent(event)
