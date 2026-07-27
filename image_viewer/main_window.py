@@ -85,6 +85,7 @@ class MainWindow(QMainWindow):
         """从设置恢复：打开一个新的图片窗口并加载设置。"""
         self._window_counter += 1
         win = ImageWindow(self._window_counter, self.settings_manager, self)
+        win._source_settings = vs  # 绑定源引用，关闭时直接更新而非新增
         win.window_closed.connect(self._on_window_closed)
         self._image_windows.append(win)
         win.load_settings(

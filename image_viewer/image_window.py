@@ -326,6 +326,11 @@ class ImageWindow(QMainWindow):
         self._screen_dpi: float = 0.0
         self._calibrated: bool = False
 
+        # 如果从已有 ViewSettings 恢复，保留引用以便直接更新
+        self._source_settings = None
+        # PDF 页码（-1 表示非 PDF）
+        self._pdf_page: int = -1
+
         # 内嵌校准状态
         self._calib_active: bool = False
         self._calib_step: int = 0
@@ -424,48 +429,45 @@ class ImageWindow(QMainWindow):
         drawer_layout.setContentsMargins(8, 4, 8, 4)
         drawer_layout.setSpacing(6)
 
-        btn_open = ToolButton() if FLUENT_AVAILABLE else PushButton("打开")
+        btn_open = PushButton("打开")
         if FLUENT_AVAILABLE:
             btn_open.setIcon(FIF.FOLDER)
         btn_open.setToolTip("打开图片/PDF资源文件")
         btn_open.clicked.connect(self._on_open_image)
         drawer_layout.addWidget(btn_open)
 
-        # 左旋 - 文字符号，颜色自适应主题
-        btn_rot_l = ToolButton() if FLUENT_AVAILABLE else PushButton("↺")
-        btn_rot_l.setText("↺")
-        btn_rot_l.setToolTip("向左旋转 90°")
-        btn_rot_l.clicked.connect(self._on_rotate_left)
-        drawer_layout.addWidget(btn_rot_l)
+        self.btn_rot_l = PushButton("↺")
+        self.btn_rot_l.setToolTip("向左旋转 90°")
+        self.btn_rot_l.clicked.connect(self._on_rotate_left)
+        drawer_layout.addWidget(self.btn_rot_l)
 
-        # 右旋 - 文字符号，颜色自适应主题
-        btn_rot_r = ToolButton() if FLUENT_AVAILABLE else PushButton("↻")
-        btn_rot_r.setText("↻")
-        btn_rot_r.setToolTip("向右旋转 90°")
-        btn_rot_r.clicked.connect(self._on_rotate_right)
-        drawer_layout.addWidget(btn_rot_r)
+        self.btn_rot_r = PushButton("↻")
+        self.btn_rot_r.setToolTip("向右旋转 90°")
+        self.btn_rot_r.clicked.connect(self._on_rotate_right)
+        drawer_layout.addWidget(self.btn_rot_r)
 
-        self.tb_lock_zoom = ToggleButton("锁定缩放") if FLUENT_AVAILABLE else ToggleButton("锁定缩放")
+        self.tb_lock_zoom = ToggleButton("🔒缩放") if FLUENT_AVAILABLE else ToggleButton("🔒缩放")
+        self.tb_lock_zoom.setCheckable(True)
         self.tb_lock_zoom.clicked.connect(self._on_lock_zoom)
         drawer_layout.addWidget(self.tb_lock_zoom)
 
-        self.tb_lock_pan = ToggleButton("锁定拖动") if FLUENT_AVAILABLE else ToggleButton("锁定拖动")
+        self.tb_lock_pan = ToggleButton("🔒拖动") if FLUENT_AVAILABLE else ToggleButton("🔒拖动")
+        self.tb_lock_pan.setCheckable(True)
         self.tb_lock_pan.clicked.connect(self._on_lock_pan)
         drawer_layout.addWidget(self.tb_lock_pan)
 
-        self.tb_lock_rot = ToggleButton("锁定旋转") if FLUENT_AVAILABLE else ToggleButton("锁定旋转")
+        self.tb_lock_rot = ToggleButton("🔒旋转") if FLUENT_AVAILABLE else ToggleButton("🔒旋转")
+        self.tb_lock_rot.setCheckable(True)
         self.tb_lock_rot.clicked.connect(self._on_lock_rot)
         drawer_layout.addWidget(self.tb_lock_rot)
 
-        self.btn_1to1 = ToolButton() if FLUENT_AVAILABLE else PushButton("1:1")
-        if FLUENT_AVAILABLE:
-            self.btn_1to1.setIcon(FIF.ZOOM)
-        self.btn_1to1.setToolTip("重置到上次校准（若未校准则不可用）")
+        self.btn_1to1 = PushButton("重置")
+        self.btn_1to1.setToolTip("重置到上次校准（未校准或缩放锁定时不可用）")
         self.btn_1to1.clicked.connect(self._on_real_1to1)
         self.btn_1to1.setEnabled(False)
         drawer_layout.addWidget(self.btn_1to1)
 
-        btn_calib = ToolButton() if FLUENT_AVAILABLE else PushButton("校准")
+        btn_calib = PushButton("校准")
         if FLUENT_AVAILABLE:
             btn_calib.setIcon(FIF.CERTIFICATE)
         btn_calib.setToolTip("校准向导")
@@ -522,10 +524,12 @@ class ImageWindow(QMainWindow):
             if dlg.exec_() == PdfPageSelector.Accepted and dlg.selected_pixmap is not None:
                 self.canvas.load_pixmap(dlg.selected_pixmap)
                 self.canvas.set_image_path(path)
-                self.setWindowTitle(f"图片窗口 #{self.window_id} - {os.path.basename(path)}")
+                self._pdf_page = dlg.selected_page
+                self.setWindowTitle(f"图片窗口 #{self.window_id} - {os.path.basename(path)} (第{dlg.selected_page+1}页)")
                 self._update_status()
         else:
             if self.canvas.load_image(path):
+                self._pdf_page = -1
                 self.setWindowTitle(f"图片窗口 #{self.window_id} - {os.path.basename(path)}")
                 self._update_status()
 
@@ -542,12 +546,15 @@ class ImageWindow(QMainWindow):
         self.tb_lock_zoom.setChecked(checked)
         self.action_lock_zoom.setChecked(checked)
         if checked:
-            self.canvas.setCursor(Qt.ForbiddenCursor)
             self.action_lock_zoom.setText("🔓 解锁缩放")
+            self.tb_lock_zoom.setText("🔓缩放")
+            self.action_real_1to1.setEnabled(False)
+            self.btn_1to1.setEnabled(False)
         else:
-            self.canvas.setCursor(Qt.ArrowCursor)
             self.action_lock_zoom.setText("🔒 锁定缩放")
-        self._update_status()
+            self.tb_lock_zoom.setText("🔒缩放")
+            self.action_real_1to1.setEnabled(self._calibrated)
+            self.btn_1to1.setEnabled(self._calibrated)
 
     def _on_lock_pan(self, checked=None):
         if checked is None:
@@ -557,9 +564,10 @@ class ImageWindow(QMainWindow):
         self.action_lock_pan.setChecked(checked)
         if checked:
             self.action_lock_pan.setText("🔓 解锁拖动")
+            self.tb_lock_pan.setText("🔓拖动")
         else:
             self.action_lock_pan.setText("🔒 锁定拖动")
-        self._update_status()
+            self.tb_lock_pan.setText("🔒拖动")
 
     def _on_lock_rot(self, checked=None):
         if checked is None:
@@ -569,9 +577,18 @@ class ImageWindow(QMainWindow):
         self.action_lock_rot.setChecked(checked)
         if checked:
             self.action_lock_rot.setText("🔓 解锁旋转")
+            self.tb_lock_rot.setText("🔓旋转")
+            self.action_rotate_left.setEnabled(False)
+            self.action_rotate_right.setEnabled(False)
+            self.btn_rot_l.setEnabled(False)
+            self.btn_rot_r.setEnabled(False)
         else:
             self.action_lock_rot.setText("🔒 锁定旋转")
-        self._update_status()
+            self.tb_lock_rot.setText("🔒旋转")
+            self.action_rotate_left.setEnabled(True)
+            self.action_rotate_right.setEnabled(True)
+            self.btn_rot_l.setEnabled(True)
+            self.btn_rot_r.setEnabled(True)
 
     def _on_real_1to1(self):
         if not self._calibrated or self._image_mm_per_px <= 0 or self._screen_dpi <= 0:
@@ -580,7 +597,16 @@ class ImageWindow(QMainWindow):
             return
         screen_ppmm = self._screen_dpi / 25.4
         target_scale = screen_ppmm * self._image_mm_per_px
-        if target_scale > 0:
+        old_scale = self.canvas.scale
+        if target_scale > 0 and abs(target_scale - old_scale) > 1e-6:
+            # 保持窗口中心对应的图片内容点不变
+            ratio = target_scale / old_scale
+            cx = self.canvas.width() / 2.0
+            cy = self.canvas.height() / 2.0
+            old_off = self.canvas.offset
+            dx = cx - old_off.x()
+            dy = cy - old_off.y()
+            self.canvas.offset = QPointF(cx - ratio * dx, cy - ratio * dy)
             self.canvas.scale = target_scale
             self.canvas.update()
 
@@ -682,8 +708,8 @@ class ImageWindow(QMainWindow):
         self._image_mm_per_px = mm_per_px
         self._screen_dpi = screen_dpi
         self._calibrated = mm_per_px > 0 and screen_dpi > 0
-        self.action_real_1to1.setEnabled(self._calibrated)
-        self.btn_1to1.setEnabled(self._calibrated)
+        self.action_real_1to1.setEnabled(self._calibrated and not self.canvas.lock_zoom)
+        self.btn_1to1.setEnabled(self._calibrated and not self.canvas.lock_zoom)
         self._auto_save_to_manager()
         if self._calibrated:
             self._on_real_1to1()
@@ -696,7 +722,7 @@ class ImageWindow(QMainWindow):
             self.toolbar.hide()
             self._position_drawer()
             self.drawer.show_drawer()
-            self.action_fullscreen.setText("退出全屏")
+            self.action_fullscreen.setText("⛶ 退出全屏")
         else:
             self.showNormal()
             if self._pre_fullscreen_geometry:
@@ -704,7 +730,7 @@ class ImageWindow(QMainWindow):
             self._is_fullscreen = False
             self.toolbar.show()
             self.drawer.hide()
-            self.action_fullscreen.setText("全屏")
+            self.action_fullscreen.setText("⛶ 全屏")
 
     def _position_drawer(self):
         dw = self.drawer.sizeHint().width()
@@ -738,15 +764,42 @@ class ImageWindow(QMainWindow):
         super().closeEvent(event)
 
     def _auto_save_to_manager(self):
-        """如果当前有图片，自动将视图状态保存到 SettingsManager 的根下。"""
+        """关闭窗口时自动保存视图状态。"""
         if not self.canvas.has_image or self.settings_manager is None:
             return
         s = self.get_current_settings()
-        name = os.path.basename(s["image_path"] or "未命名")
+        img_path = s["image_path"]
         from .settings_manager import ViewSettings
-        item = ViewSettings(
+
+        # 生成名称：PDF 加上页码
+        base_name = os.path.basename(img_path or "未命名")
+        if self._pdf_page >= 0:
+            name = f"{base_name} (第{self._pdf_page + 1}页)"
+        else:
+            name = base_name
+
+        # 如果窗口来自已有 ViewSettings（双击恢复），直接更新该对象
+        if self._source_settings is not None:
+            vs = self._source_settings
+            vs.name = name
+            vs.image_path = img_path
+            vs.scale = s["scale"]
+            vs.offset_x = s["offset_x"]
+            vs.offset_y = s["offset_y"]
+            vs.rotation = s["rotation"]
+            vs.lock_zoom = s["lock_zoom"]
+            vs.lock_pan = s["lock_pan"]
+            vs.lock_rotation = s["lock_rotation"]
+            vs.image_mm_per_px = s["image_mm_per_px"]
+            vs.screen_dpi = s["screen_dpi"]
+            vs.calibrated = s["calibrated"]
+            self.settings_manager.save()
+            return
+
+        # 新窗口：总是新建条目（同一文件的不同窗口视为不同地图）
+        self.settings_manager.add_item(self.settings_manager.root, ViewSettings(
             name=name,
-            image_path=s["image_path"],
+            image_path=img_path,
             scale=s["scale"],
             offset_x=s["offset_x"],
             offset_y=s["offset_y"],
@@ -757,25 +810,7 @@ class ImageWindow(QMainWindow):
             image_mm_per_px=s["image_mm_per_px"],
             screen_dpi=s["screen_dpi"],
             calibrated=s["calibrated"],
-        )
-        # 查找是否已有同名 (image_path) 的设置项，有则更新，无则新增
-        root = self.settings_manager.root
-        for existing in root.items:
-            if existing.image_path == s["image_path"]:
-                existing.name = item.name
-                existing.scale = item.scale
-                existing.offset_x = item.offset_x
-                existing.offset_y = item.offset_y
-                existing.rotation = item.rotation
-                existing.lock_zoom = item.lock_zoom
-                existing.lock_pan = item.lock_pan
-                existing.lock_rotation = item.lock_rotation
-                existing.image_mm_per_px = item.image_mm_per_px
-                existing.screen_dpi = item.screen_dpi
-                existing.calibrated = item.calibrated
-                self.settings_manager.save()
-                return
-        self.settings_manager.add_item(root, item)
+        ))
 
     def load_settings(self, image_path: str, scale: float, offset_x: float, offset_y: float,
                       rotation: float, lock_zoom: bool, lock_pan: bool, lock_rotation: bool,
@@ -805,13 +840,18 @@ class ImageWindow(QMainWindow):
             self.tb_lock_zoom.setChecked(lock_zoom)
             self.tb_lock_pan.setChecked(lock_pan)
             self.tb_lock_rot.setChecked(lock_rotation)
+            self.tb_lock_zoom.setText("🔓缩放" if lock_zoom else "🔒缩放")
+            self.tb_lock_pan.setText("🔓拖动" if lock_pan else "🔒拖动")
+            self.tb_lock_rot.setText("🔓旋转" if lock_rotation else "🔒旋转")
             self._image_mm_per_px = image_mm_per_px
             self._screen_dpi = screen_dpi
             self._calibrated = calibrated
-            self.action_real_1to1.setEnabled(calibrated)
-            self.btn_1to1.setEnabled(calibrated)
-            if lock_zoom:
-                self.canvas.setCursor(Qt.ForbiddenCursor)
+            self.action_real_1to1.setEnabled(calibrated and not lock_zoom)
+            self.btn_1to1.setEnabled(calibrated and not lock_zoom)
+            self.action_rotate_left.setEnabled(not lock_rotation)
+            self.action_rotate_right.setEnabled(not lock_rotation)
+            self.btn_rot_l.setEnabled(not lock_rotation)
+            self.btn_rot_r.setEnabled(not lock_rotation)
             self.canvas.update()
             self.setWindowTitle(f"图片窗口 #{self.window_id} - {os.path.basename(image_path)}")
 

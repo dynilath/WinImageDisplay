@@ -232,19 +232,17 @@ class ImageCanvas(QWidget):
         """旋转图片，同时调整偏移使窗口中心对应的图片内容点不变。"""
         w, h = self.width(), self.height()
         cx, cy = w / 2.0, h / 2.0
-        # 窗口中心相对 offset 的向量
-        dx = cx - self._offset.x()
-        dy = cy - self._offset.y()
-        # Qt 屏幕坐标 Y 轴向下，rotate(θ) 为顺时针旋转
-        rad = math.radians(delta_deg)
-        c = math.cos(rad)
-        s = math.sin(rad)
-        # 顺时针旋转向量 (dx, dy)
-        nx = dx * c + dy * s
-        ny = -dx * s + dy * c
-        # 新 offset: 窗口中心 − 旋转后的向量
-        self._offset = QPointF(cx - nx, cy - ny)
+        # 1) 记录旋转前，窗口中心的图片坐标
+        center_img = self._screen_to_image(QPoint(int(cx), int(cy)))
+        # 2) 旋转
         self._rotation += delta_deg
+        # 3) 计算旋转后同一图片坐标在屏幕上的位置
+        center_new = self._image_to_screen(center_img)
+        # 4) 补偿偏移，使该点回到窗口中心
+        self._offset = QPointF(
+            self._offset.x() + cx - center_new.x(),
+            self._offset.y() + cy - center_new.y(),
+        )
         self.update()
         self.view_changed.emit()
 
@@ -302,6 +300,11 @@ class ImageCanvas(QWidget):
             painter.scale(self._scale, self._scale)
             painter.rotate(self._rotation)
             painter.drawPixmap(0, 0, self._pixmap)
+            # 图片边界框（调试用）
+            pw, ph = self._pixmap.width(), self._pixmap.height()
+            painter.setPen(QPen(QColor(0, 255, 128, 120), 1.5))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(0, 0, pw, ph)
             painter.restore()
 
             # 校准线

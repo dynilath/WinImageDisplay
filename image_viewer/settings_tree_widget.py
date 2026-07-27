@@ -1,4 +1,4 @@
-"""设置树形管理控件：用 QTreeWidget 展示分组与设置项，支持快速恢复。"""
+"""地图管理控件：用 QTreeWidget 展示分组与设置项，支持快速恢复、拖放持久化。"""
 
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import (
@@ -38,8 +38,54 @@ KIND_GROUP = "group"
 KIND_ITEM = "item"
 
 
+class _PersistTree(QTreeWidget):
+    """支持拖放后自动持久化到 SettingsManager 的树控件。"""
+
+    def __init__(self, sm, parent=None):
+        super().__init__(parent)
+        self._sm = sm
+        self.setHeaderHidden(True)
+        self.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.setDragDropMode(QTreeWidget.InternalMove)
+        self.setAlternatingRowColors(True)
+        self.setColumnCount(1)
+
+    def dropEvent(self, event):
+        super().dropEvent(event)
+        # 拖放后将树结构同步回数据模型并持久化
+        self._sync_tree_to_model()
+        self._sm.save()
+
+    def _sync_tree_to_model(self):
+        """从当前树结构重建 SettingsManager.root 的 groups/items。"""
+        root = self._sm.root
+        root.groups.clear()
+        root.items.clear()
+        self._collect_from_items(self.invisibleRootItem(), root)
+
+    def _collect_from_items(self, parent_item, group: SettingsGroup):
+        """递归将 QTreeWidgetItem 层级写回 SettingsGroup。"""
+        for i in range(parent_item.childCount()):
+            child = parent_item.child(i)
+            kind = child.data(0, ROLE_KIND)
+            if kind == KIND_GROUP:
+                sub = child.data(0, ROLE_GROUP)
+                if sub is not None:
+                    sub.groups.clear()
+                    sub.items.clear()
+                else:
+                    # 如果数据丢失（不应该发生），创建新的
+                    sub = SettingsGroup(name=child.text(0).replace("📁 ", "").strip())
+                group.groups.append(sub)
+                self._collect_from_items(child, sub)
+            elif kind == KIND_ITEM:
+                item = child.data(0, ROLE_ITEM)
+                if item is not None:
+                    group.items.append(item)
+
+
 class SettingsTreeWidget(QWidget):
-    """侧边栏：树状管理设置，双击恢复。"""
+    """侧边栏：树状管理地图，双击恢复。"""
 
     # 双击设置项时发出 (ViewSettings)
     item_activated = pyqtSignal(object)
@@ -58,7 +104,7 @@ class SettingsTreeWidget(QWidget):
         # 标题栏
         title_layout = QHBoxLayout()
         from PyQt5.QtWidgets import QLabel as _QLabel
-        self.title = _QLabel("📁 设置管理")
+        self.title = _QLabel("📁 地图管理")
         title_layout.addWidget(self.title)
         title_layout.addStretch()
 
@@ -70,12 +116,7 @@ class SettingsTreeWidget(QWidget):
         layout.addLayout(title_layout)
 
         # 树
-        self.tree = QTreeWidget()
-        self.tree.setHeaderHidden(True)
-        self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.tree.setDragDropMode(QTreeWidget.InternalMove)
-        self.tree.setAlternatingRowColors(True)
-        self.tree.setColumnCount(1)
+        self.tree = _PersistTree(self.sm)
         self.tree.itemDoubleClicked.connect(self._on_item_double_clicked)
         self.tree.customContextMenuRequested.connect(self._on_context_menu)
         layout.addWidget(self.tree, 1)
@@ -104,6 +145,7 @@ class SettingsTreeWidget(QWidget):
             leaf = QTreeWidgetItem([f"🖼️ {item.name}"])
             leaf.setData(0, ROLE_KIND, KIND_ITEM)
             leaf.setData(0, ROLE_ITEM, item)
+            leaf.setFlags(leaf.flags() & ~Qt.ItemIsDropEnabled)
             leaf.setToolTip(0, f"图片: {item.image_path}\n缩放: {item.scale:.2f}\n已校准: {'是' if item.calibrated else '否'}")
             parent_item.addChild(leaf)
 
@@ -150,6 +192,10 @@ class SettingsTreeWidget(QWidget):
             act_add_sub.triggered.connect(lambda: self._add_sub_group(group, item))
             menu.addAction(act_add_sub)
 
+            act_rename = QAction("重命名分组", self)
+            act_rename.triggered.connect(lambda: self._rename_group(group, item))
+            menu.addAction(act_rename)
+
             if group is not self.sm.root:
                 act_del = QAction("删除分组", self)
                 act_del.triggered.connect(lambda: self._delete_group(group, item))
@@ -177,6 +223,13 @@ class SettingsTreeWidget(QWidget):
             self.sm.add_group(parent_group, name.strip())
             self.refresh_tree()
 
+    def _rename_group(self, group, item):
+        name, ok = QInputDialog.getText(self, "重命名分组", "新名称：", text=group.name)
+        if ok and name.strip():
+            group.name = name.strip()
+            self.sm.save()
+            self.refresh_tree()
+
     def _delete_group(self, group, item):
         parent_item = item.parent()
         if not parent_item:
@@ -196,7 +249,7 @@ class SettingsTreeWidget(QWidget):
             return
         parent_group = parent_item.data(0, ROLE_GROUP)
         reply = QMessageBox.question(
-            self, "确认", f"确定删除设置「{view_settings.name}」？",
+            self, "确认", f"确定删除地图「{view_settings.name}」？",
             QMessageBox.Yes | QMessageBox.No,
         )
         if reply == QMessageBox.Yes:
