@@ -15,6 +15,7 @@ from .image_window import ImageWindow
 from .scene_canvas import SceneCanvas
 from .settings_manager import SettingsManager
 from .settings_tree_widget import ROLE_ITEM, SettingsTreeWidget
+from .updates import UpdateButton
 from .workspace import Scene, Workspace
 
 
@@ -111,6 +112,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.settings_tree)
         buttons(layout, [("新建单图窗口", self._new_image_window), ("导入为素材", self._import_settings)])
         self.tabs.addTab(legacy, "单图配置")
+        self.updates = UpdateButton(self)
+        side.addWidget(self.updates, 0, Qt.AlignLeft)
 
     def _build_toolbar(self):
         bar = self.bar = self.addToolBar("场景工具")
