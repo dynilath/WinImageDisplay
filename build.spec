@@ -19,7 +19,6 @@ a = Analysis(
         'PyQt5',
         'PIL',
         'PIL.Image',
-        'fitz',
         'pymupdf',
     ],
     hookspath=[],

@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 from dataclasses import dataclass, field, asdict
 from typing import List, Optional
 
@@ -25,6 +26,7 @@ class ViewSettings:
     screen_dpi: float = 0.0
     # 校准是否已完成
     calibrated: bool = False
+    pdf_page: int = -1
 
 
 @dataclass
@@ -82,6 +84,10 @@ class SettingsManager:
         for gd in data.get("groups", []):
             group.groups.append(self._dict_to_group(gd))
         for item in data.get("items", []):
+            if "pdf_page" not in item and item.get("image_path", "").lower().endswith(".pdf"):
+                page = re.search(r"\(第(\d+)页\)$", item.get("name", ""))
+                if page:
+                    item["pdf_page"] = int(page[1]) - 1
             group.items.append(ViewSettings(**item))
         return group
 

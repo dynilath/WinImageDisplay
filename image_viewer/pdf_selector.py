@@ -1,7 +1,7 @@
 """PDF 页面选择对话框：展示各页缩略图，选择某一页作为图片嵌入。"""
 
 import os
-import fitz  # pymupdf
+import pymupdf as fitz
 
 from PyQt5.QtCore import Qt, QSize, pyqtSignal
 from PyQt5.QtGui import QPixmap, QImage, QFont, QPainter, QColor, QPen
@@ -141,8 +141,22 @@ class PdfPageSelector(QDialog):
             self.reject()
             return
 
-        self._build_ui()
-        self._load_thumbnails()
+        try:
+            self._build_ui()
+            self._load_thumbnails()
+        except Exception as e:
+            self._doc.close()
+            self._doc = None
+            QMessageBox.critical(self, "错误", f"无法读取 PDF 页面：{e}")
+
+    def exec_(self):
+        if self._doc is None:
+            return QDialog.Rejected
+        try:
+            return super().exec_()
+        finally:
+            self._doc.close()
+            self._doc = None
 
     @property
     def selected_pixmap(self) -> QPixmap | None:
@@ -251,22 +265,15 @@ class PdfPageSelector(QDialog):
             return
         self.accept()
 
-    def closeEvent(self, event):
-        if self._doc:
-            self._doc.close()
-        super().closeEvent(event)
-
     @staticmethod
     def render_page(pdf_path: str, page_index: int = 0, dpi: int = FULL_DPI) -> QPixmap | None:
         """快捷方法：渲染 PDF 指定页为 QPixmap，无需弹窗。"""
         try:
-            doc = fitz.open(pdf_path)
-            page = doc.load_page(page_index)
-            zoom = dpi / 72.0
-            mat = fitz.Matrix(zoom, zoom)
-            pix = page.get_pixmap(matrix=mat)
-            img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format_RGB888)
-            doc.close()
-            return QPixmap.fromImage(img)
+            with fitz.open(pdf_path) as doc:
+                page = doc.load_page(page_index)
+                zoom = dpi / 72.0
+                pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom))
+                img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format_RGB888)
+                return QPixmap.fromImage(img)
         except Exception:
             return None

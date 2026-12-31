@@ -793,33 +793,22 @@ class ImageWindow(QMainWindow):
             vs.image_mm_per_px = s["image_mm_per_px"]
             vs.screen_dpi = s["screen_dpi"]
             vs.calibrated = s["calibrated"]
+            vs.pdf_page = self._pdf_page
             self.settings_manager.save()
             return
 
         # 新窗口：总是新建条目（同一文件的不同窗口视为不同地图）
-        self.settings_manager.add_item(self.settings_manager.root, ViewSettings(
-            name=name,
-            image_path=img_path,
-            scale=s["scale"],
-            offset_x=s["offset_x"],
-            offset_y=s["offset_y"],
-            rotation=s["rotation"],
-            lock_zoom=s["lock_zoom"],
-            lock_pan=s["lock_pan"],
-            lock_rotation=s["lock_rotation"],
-            image_mm_per_px=s["image_mm_per_px"],
-            screen_dpi=s["screen_dpi"],
-            calibrated=s["calibrated"],
-        ))
+        self._source_settings = ViewSettings(name=name, pdf_page=self._pdf_page, **s)
+        self.settings_manager.add_item(self.settings_manager.root, self._source_settings)
 
     def load_settings(self, image_path: str, scale: float, offset_x: float, offset_y: float,
                       rotation: float, lock_zoom: bool, lock_pan: bool, lock_rotation: bool,
-                      image_mm_per_px: float, screen_dpi: float, calibrated: bool):
+                      image_mm_per_px: float, screen_dpi: float, calibrated: bool, pdf_page: int = -1):
         if image_path and os.path.exists(image_path):
             ext = os.path.splitext(image_path)[1].lower()
             if ext == ".pdf":
-                # PDF: 渲染第一页为图片
-                pix = PdfPageSelector.render_page(image_path, page_index=0)
+                self._pdf_page = max(0, pdf_page)
+                pix = PdfPageSelector.render_page(image_path, page_index=self._pdf_page)
                 if pix is not None:
                     self.canvas.load_pixmap(pix)
                     self.canvas.set_image_path(image_path)
