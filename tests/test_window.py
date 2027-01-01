@@ -8,14 +8,18 @@ from unittest.mock import patch
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 import pymupdf
-from PyQt5.QtCore import QPoint, QPointF, Qt
-from PyQt5.QtGui import QDragEnterEvent, QDropEvent, QFont, QFontDatabase, QPainter, QPixmap
+from PyQt5.QtCore import QMimeData, QPoint, QPointF, Qt, QTimer, QUrl
+from PyQt5.QtGui import QColor, QDragEnterEvent, QDropEvent, QFont, QFontDatabase, QImage, QPainter, QPixmap, QWheelEvent
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication, QInputDialog
+from PyQt5.QtWidgets import (
+    QApplication, QFileDialog, QGroupBox, QInputDialog, QLabel, QMessageBox, QToolBar, QToolButton,
+)
 
 from image_viewer.asset_editor import AssetEditor
 from image_viewer.main_window import MainWindow
-from image_viewer.workspace import Workspace
+from image_viewer.regions import layer_transform
+from image_viewer.scene_manager import SceneManager, scene_thumbnail
+from image_viewer.workspace import Calibration, Scene, Workspace
 
 app = QApplication.instance() or QApplication([])
 
@@ -42,11 +46,10 @@ class WindowTests(unittest.TestCase):
         asset = self.win.workspace.assets[key]
         asset.walls = [[300, 0, 300, 400]]
         asset.grid.enabled = asset.grid.limited = True
+        asset.grid.divisions = 2
         asset.grid.seeds = [[125, 100]]
         asset.grid.color = "#0000ff"
         asset.grid.opacity = 100
-        self.win.workspace.screen_dpi = 50
-        self.win.canvas.real_size()
         return asset
 
     def test_drop_fog_save_and_switch(self):
@@ -61,9 +64,14 @@ class WindowTests(unittest.TestCase):
         event = QDropEvent(QPointF(pos), Qt.CopyAction, data, Qt.LeftButton, Qt.NoModifier)
         QApplication.sendEvent(c, event)
         self.assertEqual(c.scene.layers[0].asset_id, asset.id)
+        def color(image, x, y):
+            # QTest 和画布使用逻辑坐标，抓图按设备像素取样。
+            point = (pos + QPoint(x, y)) * image.devicePixelRatio()
+            return image.pixelColor(point).name()
+
         image = c.grab().toImage()
-        self.assertEqual(image.pixelColor(pos + QPoint(-50, 10)).name(), "#0000ff")
-        self.assertEqual(image.pixelColor(pos + QPoint(50, 10)).name(), "#ffffff")
+        self.assertEqual(color(image, -50, 10), "#0000ff")
+        self.assertEqual(color(image, 50, 10), "#ffffff")
 
         def drag(start, end):
             QTest.mousePress(c, Qt.LeftButton, pos=pos + start)
@@ -75,15 +83,16 @@ class WindowTests(unittest.TestCase):
         win._mode("reveal")
         QTest.mouseClick(c, Qt.LeftButton, pos=pos + QPoint(-100, 0))
         image = c.grab().toImage()
-        self.assertEqual(image.pixelColor(pos + QPoint(-100, 0)).name(), "#ffffff")
-        self.assertEqual(image.pixelColor(pos + QPoint(100, 0)).name(), "#000000")
+        self.assertEqual(color(image, -100, 0), "#ffffff")
+        self.assertEqual(color(image, 100, 0), "#000000")
         self.assertEqual(Workspace.load(win.path), win.workspace)
         win.undo.trigger()
-        self.assertEqual(c.grab().toImage().pixelColor(pos + QPoint(-100, 0)).name(), "#000000")
+        self.assertEqual(color(c.grab().toImage(), -100, 0), "#000000")
         win.redo.trigger()
         first = win.workspace.scene
         with patch.object(QInputDialog, "getText", return_value=("二层", True)):
-            win._new_scene()
+            QTimer.singleShot(0, lambda: app.activeModalWidget()._create())
+            win._manage_scenes()
         self.assertFalse(c.scene.fog)
         win._place(asset.id)
         self.assertFalse(c.scene.fog)
@@ -97,25 +106,210 @@ class WindowTests(unittest.TestCase):
         win, c = self.win, self.win.canvas
         a = self.add_map()
         win._place(a.id)
-        with patch.object(QInputDialog, "getDouble", return_value=(100, True)):
-            win._calibrate(400)
-        self.assertAlmostEqual(c.scale * a.cell_px * a.mm_per_px, 203.2)
-        win._mode("move")
+        with patch("image_viewer.asset_library.calibrate", return_value=Calibration(100, 101.6)):
+            win.library.calibrate(a.id)
+        self.assertAlmostEqual(c.scale * a.cell_px * a.display_scale, 203.2)
+        self.assertEqual(c.tool, "move")
         pos = c.rect().center()
         QTest.mousePress(c, Qt.LeftButton, pos=pos)
         QTest.mouseRelease(c, Qt.LeftButton, pos=pos + QPoint(100, 20))
-        self.assertEqual(c.scene.layers[0].x, 25)
+        self.assertEqual(c.scene.layers[0].x, 100)
         win._modify("rotate")
         self.assertEqual(c.scene.layers[0].rotation, 90)
         win._lock(True)
         self.assertTrue(Workspace.load(win.path).scene.locked)
-        self.assertEqual(Workspace.load(win.path).scene.layers[0].x, 25)
+        self.assertEqual(Workspace.load(win.path).scene.layers[0].x, 100)
         win._fullscreen()
         app.processEvents()
         QTest.keyClick(c, Qt.Key_R)
         self.assertEqual(c.tool, "reveal")
         QTest.keyClick(c, Qt.Key_Escape)
         self.assertFalse(c.presenting)
+
+    def test_scene_move_and_middle_button_pan(self):
+        win, c = self.win, self.win.canvas
+        win._place(self.add_map().id)
+        self.assertEqual([a.text() for a in win.group.actions()], ["移动", "框选迷雾", "点击揭雾"])
+        self.assertNotIn("P", [a.shortcut().toString() for a in win.actions()])
+        self.assertTrue(win.modes["move"].isChecked())
+        pos = c.rect().center()
+
+        def drag(button):
+            QTest.mousePress(c, button, pos=pos)
+            QTest.mouseRelease(c, button, pos=pos + QPoint(30, 15))
+
+        for mode in ("move", "fog", "reveal"):
+            win.modes[mode].trigger()
+            before = QPointF(c.center)
+            drag(Qt.MiddleButton)
+            self.assertEqual(c.center, before - QPointF(30, 15))
+            self.assertEqual(c.tool, mode)
+            self.assertEqual(c.scene.layers[0].x, 0)
+            self.assertFalse(c.scene.fog)
+        self.assertEqual(Workspace.load(win.path).scene.center_x, -90)
+        QTest.keyClick(c, Qt.Key_Escape)
+        self.assertEqual(c.tool, "move")
+        self.assertTrue(win.modes["move"].isChecked())
+        win._lock(True)
+        drag(Qt.MiddleButton)
+        drag(Qt.LeftButton)
+        self.assertEqual(c.center, QPointF(-90, -45))
+        self.assertEqual(c.scene.layers[0].x, 0)
+        win._lock(False)
+        drag(Qt.LeftButton)
+        self.assertEqual(c.scene.layers[0].x, 30)
+        win._mode("fog")
+        win.workspace.scenes.append(Scene("二层"))
+        win._switch(1)
+        self.assertEqual(c.tool, "move")
+        self.assertTrue(win.modes["move"].isChecked())
+
+    def test_scene_has_no_zoom_or_calibration_controls(self):
+        win, c = self.win, self.win.canvas
+        a = self.add_map()
+        a.apply_calibration(Calibration(100, 64))
+        win._place(a.id)
+        c.center = QPointF(27, -19)
+        win._save()
+        key_names = [action.shortcut().toString() for action in win.actions()]
+        for key in ["Home", "1", "Ctrl+K"]:
+            self.assertNotIn(key, key_names)
+        titles = {action.text() for action in win.bar.actions()}
+        self.assertFalse(titles & {"适应窗口", "校准比例", "校准素材"})
+        with patch("image_viewer.asset_library.calibrate") as calibrate:
+            for flip in (False, True):
+                if flip:
+                    win._fullscreen()
+                c.setFocus()
+                app.processEvents()
+                pos = QPointF(12, 27)
+                before = c.to_model(pos)
+                for key in [Qt.Key_Home, Qt.Key_1]:
+                    QTest.keyClick(c, key)
+                QTest.keyClick(c, Qt.Key_K, Qt.ControlModifier)
+                wheel = QWheelEvent(pos, pos, QPoint(), QPoint(0, 240), Qt.NoButton,
+                                    Qt.NoModifier, Qt.NoScrollPhase, False)
+                app.sendEvent(c, wheel)
+                self.assertEqual(c.to_model(pos), before)
+                self.assertEqual(c.scale, 1)
+                self.assertEqual(c.bounds(c.scene.layers[0]).width(), 768)
+            win._fullscreen()
+            calibrate.assert_not_called()
+        with self.assertRaises(AttributeError):
+            c.scale = 0.5
+        self.assertNotIn("zoom", json.loads(win.path.read_text(encoding="utf8"))["scenes"][0])
+
+    def test_v4_zoom_removed_and_subdivision_preserved(self):
+        win = self.win
+        a = self.add_map()
+        win._place(a.id)
+        second = win.library.import_file(a.path)
+        raw = json.loads(win.path.read_text(encoding="utf8"))
+        raw["version"] = 4
+        raw["scenes"][0].update(zoom=0.37, center_x=15, center_y=-80)
+        # 旧版 10 尺地图用半格校准，普通地图虽然默认保存 2 等分但没有开启。
+        raw["assets"][a.id]["calibration"] = dict(image_px=50, screen_px=70)
+        raw["assets"][second]["grid"].update(enabled=False, divisions=2)
+        raw["assets"][second]["calibration"] = dict(image_px=160, screen_px=70)
+        win.path.write_text(json.dumps(raw), encoding="utf8")
+        reopened = MainWindow(self.root)
+        self.addCleanup(reopened.close)
+        self.assertEqual(reopened.canvas.scale, 1)
+        self.assertEqual(reopened.canvas.center, QPointF(15, -80))
+        self.assertEqual(reopened.workspace.assets[a.id].display_scale, 1.4)
+        self.assertEqual(reopened.workspace.assets[second].display_scale, 70/160)
+        self.assertEqual(reopened.workspace.assets[second].grid.divisions, 1)
+        self.assertEqual(json.loads((self.root / "workspace.v4.json").read_text(encoding="utf8")), raw)
+        self.assertEqual(reopened.workspace, Workspace.load(win.path))
+
+    def test_switch_printed_size_keeps_piece_scale_in_open_views(self):
+        win, lib = self.win, self.win.library
+        asset = self.add_map()
+        asset.grid.divisions = 1
+        asset.apply_calibration(Calibration(100, 65))
+        win._place(asset.id)
+        win._open_single(asset.id)
+        single = win._image_windows[-1]
+        editor = lib.edit()
+        self.addCleanup(lambda: [d.reject() for d in list(lib.editors.values())])
+        self.assertEqual(single.canvas.scale, 0.65)
+
+        def change_scale():
+            asset.grid.divisions = 2
+            asset.grid.origin_x = 33
+            return asset.calibration
+
+        with patch("image_viewer.asset_library.calibrate", side_effect=lambda *_: change_scale()):
+            lib.calibrate(asset.id)
+        self.assertEqual(single.canvas.scale, 1.3)
+        self.assertEqual(editor.grid_size.currentData(), 2)
+        self.assertEqual(editor.divisions.currentData(), 2)
+        self.assertEqual(editor.ox.value(), 33)
+        self.assertEqual(win.canvas.bounds(win.canvas.scene.layers[0]).width(), 780)
+        editor.enabled.setChecked(False)
+        editor.accept()
+        saved = Workspace.load(win.path).assets[asset.id]
+        self.assertFalse(saved.grid.enabled)
+        self.assertEqual(saved.grid.divisions, 2)
+        self.assertAlmostEqual(saved.play_cell_px * saved.display_scale, 65)
+
+    def test_calibrate_from_library_shortcut(self):
+        asset = self.add_map()
+        win = self.win
+
+        def draw():
+            dialog = app.activeModalWidget()
+            if not dialog:
+                return
+            try:
+                c = dialog.canvas
+                c.scale = 2
+                c.center = QPointF(300, 200)
+                center = c.rect().center()
+                QTest.mousePress(c, Qt.LeftButton, pos=center)
+                QTest.mouseRelease(c, Qt.LeftButton, pos=center + QPoint(120, 0))
+                dialog.next.click()
+                QTest.mousePress(c, Qt.LeftButton, pos=QPoint(30, 200))
+                QTest.mouseRelease(c, Qt.LeftButton, pos=QPoint(120, 200))
+                dialog.next.click()
+            finally:
+                if dialog.isVisible():
+                    dialog.reject()
+
+        win.library.items.setFocus()
+        QTimer.singleShot(0, draw)
+        QTest.keyClick(win.library.items, Qt.Key_K, Qt.ControlModifier)
+        self.assertEqual(asset.calibration, Calibration(60, 90))
+        win._place(asset.id)
+        self.assertAlmostEqual(win.canvas.bounds(win.workspace.scene.layers[0]).width(), 1800)
+        self.assertEqual(Workspace.load(win.path).assets[asset.id].calibration, Calibration(60, 90))
+
+    def test_calibration_is_shared_only_by_layers_and_windows_of_one_asset(self):
+        win, c = self.win, self.win.canvas
+        a = self.add_map()
+        win._place(a.id)
+        win._place(a.id, QPointF(800, 0))
+        second = win.library.import_file(a.path)
+        win._place(second, QPointF(-800, 0))
+        win._open_single(a.id)
+        single = win._image_windows[0]
+        win.tabs.setCurrentIndex(1)
+        win.layers.setCurrentRow(1)
+        with patch("image_viewer.asset_library.calibrate", return_value=Calibration(80, 96)):
+            win.library.calibrate(a.id)
+        self.assertEqual(c.scale, 1)
+        self.assertEqual(single.canvas.scale, 2.4)
+        self.assertEqual(c.bounds(c.scene.layers[0]).width(), 1440)
+        self.assertEqual(c.bounds(c.scene.layers[1]).width(), 1440)
+        self.assertEqual(c.bounds(c.scene.layers[2]).width(), 600)
+        self.assertIsNone(win.workspace.assets[second].calibration)
+        self.assertEqual(Workspace.load(win.path), win.workspace)
+        with patch("image_viewer.image_window.calibrate", return_value=Calibration(160, 120)):
+            single.action_calibrate.trigger()
+        self.assertEqual(a.display_scale, 1.5)
+        self.assertEqual(c.bounds(c.scene.layers[0]).width(), 900)
+        self.assertEqual(a.cell_px, 160)
+        self.assertEqual(Workspace.load(win.path), win.workspace)
 
     def test_pdf_legacy(self):
         path = self.root / "book.pdf"
@@ -125,18 +319,360 @@ class WindowTests(unittest.TestCase):
             doc.save(path)
         item = {"image_path": str(path), "name": "book.pdf (第2页)", "image_mm_per_px": 0.2}
         (self.root / "settings.json").write_text(json.dumps({"items": [item]}), encoding="utf8")
-        win = self.win
-        win.settings_manager.load()
-        win.settings_tree.refresh_tree()
-        tree = win.settings_tree.tree
-        tree.setCurrentItem(tree.topLevelItem(0))
-        win._import_settings()
+        win = MainWindow(self.root)
+        self.addCleanup(win.close)
         asset = next(iter(win.workspace.assets.values()))
         self.assertEqual(asset.page, 1)
         self.assertGreater(asset.width, asset.height)
-        self.assertAlmostEqual(asset.mm_per_px, 0.2)
-        win._restore_settings(win.settings_manager.root.items[0])
+        self.assertAlmostEqual(asset.display_scale, 0.2 * 96 / 25.4)
+        win._open_single(asset.id)
         self.assertEqual(win._image_windows[0]._pdf_page, 1)
+
+    def test_library_drop_and_paste(self):
+        win = self.win
+        pix = QImage(120, 80, QImage.Format_ARGB32)
+        pix.fill(QColor(120, 90, 40, 170))
+        win.canvas.setFocus()
+        app.clipboard().setImage(pix)
+        QTest.keyClick(win.canvas, Qt.Key_V, Qt.ControlModifier)
+        app.processEvents()
+        self.assertEqual(len(win.workspace.assets), 1)
+        asset = next(iter(win.workspace.assets.values()))
+        self.assertEqual(Path(asset.path).parent, self.root / "assets")
+        self.assertEqual(QImage(asset.path).pixelColor(0, 0).alpha(), 170)
+        urls = []
+        for filename in ("一.png", "二.png"):
+            path = str(self.root / filename)
+            self.assertTrue(pix.save(path))
+            urls.append(QUrl.fromLocalFile(path))
+        data = QMimeData()
+        data.setUrls(urls)
+        data.setImageData(pix)
+        point = QPoint(10, 10)
+        target = win.library.items.viewport()
+        enter = QDragEnterEvent(point, Qt.CopyAction, data, Qt.LeftButton, Qt.NoModifier)
+        QApplication.sendEvent(target, enter)
+        self.assertTrue(enter.isAccepted())
+        drop = QDropEvent(QPointF(point), Qt.CopyAction, data, Qt.LeftButton, Qt.NoModifier)
+        QApplication.sendEvent(target, drop)
+        self.assertTrue(drop.isAccepted())
+        self.assertEqual(len(win.workspace.assets), 3)
+        self.assertEqual(len(list((self.root / "assets").iterdir())), 3)
+        self.assertFalse(win.workspace.scene.layers)
+        self.assertEqual(win.workspace, Workspace.load(win.path))
+
+        pixels = QMimeData()
+        pixels.setData("image/png", Path(asset.path).read_bytes())
+        self.assertTrue(win.library.import_mime(pixels))
+        self.assertEqual(len(win.workspace.assets), 4)
+        self.assertFalse(win.library.import_mime(win.library.items.mimeData(win.library.items.selectedItems())))
+        self.assertEqual(Workspace.load(win.path), win.workspace)
+
+    def test_legacy_groups_missing_files_and_duplicate_views(self):
+        original = self.add_map()
+        self.win._place(original.id)
+        data = json.loads(self.win.path.read_text(encoding="utf8"))
+        data["version"] = 1
+        data["screen_dpi"] = 50
+        data.pop("legacy_imported")
+        for asset in data["assets"].values():
+            del asset["group"], asset["view"], asset["calibration"]
+            asset["cell_mm"] = 50.8
+        self.win.path.write_text(json.dumps(data), encoding="utf8")
+        first = {"name": "自定义", "image_path": original.path, "scale": 0.3, "offset_x": -42,
+                 "image_mm_per_px": 0.12, "screen_dpi": 98.5, "rotation": 90, "calibrated": True,
+                 "lock_zoom": True}
+        second = dict(first, scale=0.7)
+        missing = dict(first, image_path=str(self.root / "missing.png"))
+        legacy = {"groups": [{"name": "地区", "groups": [{"name": "村落", "items": [first, second]},
+                                                         {"name": "空分组"}]}],
+                  "items": [missing]}
+        source = self.root / "settings.json"
+        source.write_text(json.dumps(legacy), encoding="utf8")
+        win = MainWindow(self.root)
+        self.addCleanup(win.close)
+        self.assertEqual(win.workspace.scene, self.win.workspace.scene)
+        self.assertEqual(win.workspace.version, 5)
+        self.assertEqual(len(win.workspace.assets), 4)
+        unchanged, broken, a, b = win.workspace.assets.values()
+        self.assertEqual(unchanged.id, original.id)
+        self.assertAlmostEqual(unchanged.display_scale, original.display_scale)
+        self.assertFalse(broken.ready)
+        self.assertEqual(a.group, ["地区", "村落"])
+        self.assertEqual(a.view.offset_x, -42)
+        self.assertEqual(b.view.scale, 0.7)
+        self.assertAlmostEqual(a.display_scale, 0.12 * 98.5 / 25.4)
+        tree = win.library.items
+        self.assertIsNone(tree.files[broken.id].parent())
+        self.assertIs(tree.files[a.id].parent(), tree.folders["地区", "村落"])
+        self.assertIn(("地区", "空分组"), tree.folders)
+        self.assertTrue(tree.folders["地区",].isExpanded())
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(original.path, "")):
+            self.assertTrue(win.library.resolve(broken.id))
+        self.assertTrue(broken.ready)
+        win._open_single(a.id)
+        single = win._image_windows[0]
+        self.assertTrue(single.canvas.lock_zoom)
+        self.assertEqual(single.canvas.rotation, 90)
+        self.assertEqual(single.canvas.scale, 0.3)
+        single.close()
+        self.assertEqual(a.name, "自定义")
+        self.assertEqual(len(win.workspace.assets), 4)
+        del win.workspace.assets[b.id]
+        win._save()
+        again = MainWindow(self.root)
+        self.addCleanup(again.close)
+        self.assertEqual(again.workspace, win.workspace)
+        self.assertEqual(source.read_text(encoding="utf8"), json.dumps(legacy))
+
+    def test_pdf_pending_page(self):
+        path = self.root / "two.pdf"
+        with pymupdf.open() as doc:
+            doc.new_page(width=40, height=80)
+            doc.new_page(width=80, height=40)
+            doc.save(path)
+        item = {"image_path": str(path), "name": "原名", "image_mm_per_px": 0.25, "pdf_page": -1}
+        legacy = {"items": [item, dict(item, name="地图（第1页）")]}
+        (self.root / "settings.json").write_text(json.dumps(legacy), encoding="utf8")
+        win = MainWindow(self.root)
+        self.addCleanup(win.close)
+        pending, known = win.workspace.assets.values()
+        self.assertEqual(known.page, 0)
+        self.assertTrue(pending.needs_page)
+        self.assertEqual(Workspace.load(win.path), win.workspace)
+        QTimer.singleShot(0, lambda: app.activeModalWidget().reject())
+        win._place(pending.id)
+        self.assertFalse(win.workspace.scene.layers)
+        QTimer.singleShot(0, lambda: app.activeModalWidget()._confirm_page(1))
+        win._place(pending.id, QPointF(3, 4))
+        self.assertEqual(pending.page, 1)
+        self.assertEqual(pending.name, "原名")
+        self.assertAlmostEqual(pending.display_scale, 0.25 * 96 / 25.4)
+        self.assertGreater(pending.width, pending.height)
+        self.assertEqual(win.workspace.scene.layers[0].x, 3)
+        self.assertEqual(Workspace.load(win.path), win.workspace)
+
+    def test_single_window_saves_to_library(self):
+        win = self.win
+        asset = self.add_map()
+        win.library.new_single.emit()
+        single = win._image_windows[0]
+        single._open_file(asset.path)
+        with patch("image_viewer.image_window.calibrate", return_value=Calibration(31, 105)):
+            single.action_calibrate.trigger()
+        self.assertAlmostEqual(single.canvas.scale, 105 / 31)
+        single.close()
+        self.assertFalse((self.root / "settings.json").exists())
+        self.assertEqual(len(win.workspace.assets), 2)
+        added = list(win.workspace.assets.values())[-1]
+        self.assertEqual(added.calibration, Calibration(31, 105))
+        self.assertEqual(added.cell_px, 31)
+        self.assertEqual(win.workspace, Workspace.load(win.path))
+
+    def test_asset_editor_tool_groups(self):
+        asset = self.add_map()
+        editor = AssetEditor(asset, QPixmap(asset.path))
+        self.addCleanup(editor.reject)
+        editor.resize(880, 500)
+        editor.show()
+        editor.activateWindow()
+        app.processEvents()
+        tabs = editor.tabs
+        self.assertEqual([tabs.tabText(i) for i in range(tabs.count())],
+                         ["素材", "原图网格", "次级网格", "墙壁"])
+        self.assertTrue(editor.calibrate_button.isVisible())
+        bar = editor.findChild(QToolBar)
+        self.assertNotIn("pan", editor.actions)
+        self.assertNotIn("平移", [a.text() for a in bar.actions()])
+        self.assertFalse(bar.findChildren(QLabel))
+        page = tabs.currentWidget()
+        self.assertIn("棋子尺寸校准", [box.title() for box in page.findChildren(QGroupBox)])
+        self.assertFalse(page.findChildren(QLabel, "note"))
+        editor.actions["scan"].trigger()
+        self.assertEqual(editor.preview.tool, "scan")
+        editor.actions["scan"].trigger()
+        self.assertIsNone(editor.group.checkedAction())
+        self.assertEqual(editor.preview.tool, "pan")
+        preview = editor.preview
+        before = QPointF(preview.center)
+        pos = preview.rect().center()
+        QTest.mousePress(preview, Qt.LeftButton, pos=pos)
+        QTest.mouseRelease(preview, Qt.LeftButton, pos=pos + QPoint(21, 16))
+        self.assertEqual(preview.center, before - QPointF(21, 16) / preview.scale)
+        for index, keys in enumerate([("ruler", "origin"), ("room",), ("wall", "box", "erase")], 1):
+            tabs.setCurrentIndex(index)
+            app.processEvents()
+            self.assertEqual(editor.preview.tool, "pan")
+            self.assertIsNone(editor.group.checkedAction())
+            page = tabs.currentWidget()
+            self.assertEqual(page.verticalScrollBar().value(), 0)
+            buttons = {b.defaultAction(): b for b in page.findChildren(QToolButton)}
+            for key in keys:
+                button = buttons[editor.actions[key]]
+                self.assertTrue(button.isVisible())
+                button.click()
+                self.assertEqual(editor.preview.tool, key)
+                self.assertTrue(button.isChecked())
+            self.assertEqual(page.horizontalScrollBar().maximum(), 0)
+        editor._set_walls([])
+        tabs.setCurrentIndex(1)
+        editor.preview.setFocus()
+        app.processEvents()
+        QTest.keyClick(editor.preview, Qt.Key_Z, Qt.ControlModifier)
+        self.assertEqual(editor.asset.walls, asset.walls)
+        with patch("image_viewer.asset_editor.calibrate", return_value=None) as calibrate:
+            QTest.keyClick(editor.preview, Qt.Key_K, Qt.ControlModifier)
+            calibrate.assert_called_once()
+
+    def test_parallel_asset_editors_sync_and_cancel(self):
+        win, lib = self.win, self.win.library
+        a = self.add_map()
+        win._place(a.id)
+        first = lib.edit()
+        self.addCleanup(lambda: [d.reject() for d in list(lib.editors.values())])
+        self.assertIs(first, lib.edit())
+        b = lib.import_file(a.path)
+        second = lib.edit()
+        self.assertIsNone(app.activeModalWidget())
+        self.assertTrue(first.isVisible() and second.isVisible())
+        self.assertEqual(len(lib.editors), 2)
+        first.name.setText("新大厅")
+        first.enabled.setChecked(False)
+        second.name.setText("不会保存")
+        self.assertTrue(a.grid.enabled)
+        win._modify("rotate")
+        self.assertEqual(win.canvas.scene.layers[0].rotation, 90)
+        self.assertIn(a.id, win.canvas.clips)
+        first.accept()
+        self.assertEqual(set(lib.editors), {b})
+        self.assertEqual(lib.items.key(), b)
+        self.assertNotIn(a.id, win.canvas.clips)
+        self.assertIn("新大厅", win.layers.item(0).text())
+        self.assertEqual(Workspace.load(win.path), win.workspace)
+        second.reject()
+        self.assertFalse(lib.editors)
+        self.assertEqual(win.workspace.assets[b].name, "大厅")
+        win.undo.trigger()
+        self.assertEqual(win.canvas.scene.layers[0].rotation, 0)
+
+    def test_folders_and_external_changes_while_editing(self):
+        win, lib = self.win, self.win.library
+        tree = lib.items
+        a = self.add_map()
+        editor = lib.edit()
+        self.addCleanup(lambda: [d.reject() for d in list(lib.editors.values())])
+        with patch.object(QInputDialog, "getText", side_effect=[("城堡", True), ("地牢", True), ("森林", True)]):
+            tree.create_folder()
+            tree.create_folder(("城堡",))
+            tree.create_folder()
+        tree.move_item(tree.files[a.id], ("城堡", "地牢"))
+        b = lib.import_file(a.path)
+        self.assertEqual(win.workspace.assets[b].group, ["城堡", "地牢"])
+        tree.move_item(tree.files[b], ("森林",))
+        self.assertTrue(tree.folders[("森林",)].isExpanded())
+        self.assertTrue(tree.folders[("城堡",)].isExpanded())
+        tree.move_folder(("城堡",), ("王城",))
+        self.assertEqual(editor.group_path.text(), "王城 / 地牢")
+        self.assertEqual(a.group, ["王城", "地牢"])
+        tree.move_folder(("王城",), ("王城", "地牢", "王城"))
+        self.assertTrue(("王城",) in tree.folders)
+        with patch("image_viewer.asset_library.calibrate", return_value=Calibration(50, 80)):
+            lib.calibrate(a.id)
+        win._open_single(a.id)
+        win._image_windows[-1].close()
+        editor.name.setText("塔楼")
+        editor.accept()
+        saved = Workspace.load(win.path)
+        self.assertEqual(saved.assets[a.id].calibration, Calibration(50, 80))
+        self.assertIsNotNone(saved.assets[a.id].view)
+        self.assertEqual(saved.assets[a.id].group, ["王城", "地牢"])
+        self.assertIn(["森林"], saved.folders)
+        tree.move_item(tree.files[b], ())
+        self.assertFalse(win.workspace.assets[b].group)
+        self.assertIn(["森林"], Workspace.load(win.path).folders)
+
+    def test_folder_drop_and_close_with_draft(self):
+        win, lib = self.win, self.win.library
+        tree = lib.items
+        folder = tree.folder(("新地图",))
+        app.processEvents()
+        image = QImage(60, 60, QImage.Format_ARGB32)
+        image.fill(Qt.red)
+        data = QMimeData()
+        data.setImageData(image)
+        pos = tree.visualItemRect(folder).center()
+        QApplication.sendEvent(tree.viewport(), QDragEnterEvent(pos, Qt.CopyAction, data, Qt.LeftButton, Qt.NoModifier))
+        drop = QDropEvent(QPointF(pos), Qt.CopyAction, data, Qt.LeftButton, Qt.NoModifier)
+        QApplication.sendEvent(tree.viewport(), drop)
+        self.assertTrue(drop.isAccepted())
+        self.assertEqual(win.workspace.assets[tree.key()].group, ["新地图"])
+        editor = lib.edit()
+        self.addCleanup(lambda: [d.reject() for d in list(lib.editors.values())])
+        editor.name.setText("尚未保存")
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.No):
+            self.assertFalse(win.close())
+        self.assertTrue(editor.isVisible())
+        editor.accept()
+        self.assertTrue(win.close())
+
+    def test_v3_upgrade_retains_original(self):
+        a = self.add_map()
+        self.win._place(a.id)
+        raw = json.loads(self.win.path.read_text(encoding="utf8"))
+        raw["version"] = 3
+        del raw["folders"]
+        self.win.path.write_text(json.dumps(raw), encoding="utf8")
+        workspace = Workspace.load(self.win.path)
+        self.assertEqual(workspace.version, 5)
+        self.assertEqual(workspace.scene, self.win.workspace.scene)
+        workspace.save(self.win.path)
+        self.assertEqual(json.loads((self.root / "workspace.v3.json").read_text(encoding="utf8")), raw)
+
+    def test_scene_management(self):
+        win = self.win
+        a = self.add_map()
+        win._place(a.id)
+        win.canvas._gesture("fog", QPointF(0, -100), QPointF(150, 100))
+        thumb = scene_thumbnail(win.workspace.scene, win.workspace.assets, {}, {}).toImage()
+        self.assertEqual(thumb.pixelColor(295, 134).name(), "#000000")
+        self.assertEqual(thumb.pixelColor(175, 134).name(), "#ffffff")
+        first = win.workspace.scene
+        manager = SceneManager(win.workspace, win)
+        manager.show()
+        app.processEvents()
+        self.assertIn(first.id, manager.previews)
+        manager.duplicate.click()
+        self.assertEqual(win.workspace.active, 0)
+        self.assertEqual(manager.cards.currentRow(), 1)
+        self.assertNotEqual(first.id, win.workspace.scenes[1].id)
+        win.workspace.scenes[1].fog.clear()
+        self.assertTrue(first.fog)
+        with patch.object(QInputDialog, "getText", return_value=("藏书室", True)):
+            manager.rename.click()
+        manager.search.setText("找不到")
+        self.assertFalse(manager.open.isEnabled())
+        manager.search.setText("藏书")
+        self.assertEqual(manager.cards.currentRow(), 1)
+        self.assertTrue(manager.open.isEnabled())
+        manager.reject()
+        def select_next():
+            dialog = app.activeModalWidget()
+            dialog.cards.setCurrentRow(1)
+            dialog.open.click()
+        QTimer.singleShot(0, select_next)
+        win._manage_scenes()
+        self.assertEqual(Workspace.load(win.path).scene.name, "藏书室")
+        def remove_first():
+            dialog = app.activeModalWidget()
+            dialog.cards.setCurrentRow(0)
+            dialog.remove.click()
+            dialog.reject()
+        with patch.object(QMessageBox, "question", return_value=QMessageBox.Yes):
+            QTimer.singleShot(0, remove_first)
+            win._manage_scenes()
+        self.assertEqual(win.workspace.scene.name, "藏书室")
+        self.assertEqual(win.workspace.active, 0)
+        self.assertEqual(win.workspace, Workspace.load(win.path))
 
     @unittest.skipUnless(os.getenv("MAP_PREVIEW"), "optional UI preview")
     def test_preview(self):
@@ -148,8 +684,48 @@ class WindowTests(unittest.TestCase):
         self.win._mode("fog")
         self.win.canvas._gesture("fog", QPointF(0, -100), QPointF(150, 100))
         self.win.grab().save("build/board.png")
+        manager = SceneManager(self.win.workspace, self.win)
+        manager._duplicate()
+        manager.workspace.scenes[1].name = "二层"
+        manager.workspace.scenes[1].fog.clear()
+        manager.workspace.scenes[1].layers[0].rotation = 90
+        manager.workspace.scenes.append(Scene("休息区"))
+        manager._refresh(0)
+        manager.show()
+        app.processEvents()
+        while manager.queue:
+            manager._preview_next()
+        manager.grab().save("build/scenes.png")
+        manager.reject()
         editor = AssetEditor(asset, self.win.canvas.images[asset.id])
         editor.show()
         app.processEvents()
         editor.grab().save("build/editor.png")
+        editor.actions["crop"].trigger()
+        editor._gesture("crop", QPointF(30, 40), QPointF(297, 350))
+        editor.derived_name.setText("大厅 · 西侧")
+        app.processEvents()
+        editor.grab().save("build/editor-split.png")
+        for i, (name, tool) in enumerate([("grid", "ruler"), ("subgrid", "room"), ("walls", "wall")], 1):
+            editor.tabs.setCurrentIndex(i)
+            editor.actions[tool].trigger()
+            app.processEvents()
+            editor.grab().save(f"build/editor-{name}.png")
+        editor.resize(740, 480)
+        editor.tabs.setCurrentIndex(2)
+        editor.actions["room"].trigger()
+        app.processEvents()
+        editor._fit()
+        editor.grab().save("build/editor-small.png")
         editor.reject()
+        win = self.win
+        tree = win.library.items
+        win._mode("move")
+        win.canvas.scene.fog.clear()
+        tree.move_item(tree.files[asset.id], ("城堡", "一层"))
+        for name, folder in [("藏书室", ("城堡", "二层")), ("营地", ("城外",)), ("林间小径", ("城外",))]:
+            key = win.library.import_file(asset.path)
+            other = win.workspace.assets[key]
+            other.name, other.group = name, list(folder)
+            win.library.update_asset(other)
+        win.grab().save("build/folders.png")

@@ -14,7 +14,7 @@ from image_viewer.asset_editor import AssetEditor
 from image_viewer.regions import (contours, from_contours, grid_clip, layer_transform,
                                   rectangle, reveal)
 from image_viewer.wall_detection import detect_walls
-from image_viewer.workspace import Asset, Layer, Workspace
+from image_viewer.workspace import Asset, Calibration, Layer, Workspace
 
 app = QApplication.instance() or QApplication([])
 
@@ -22,7 +22,7 @@ app = QApplication.instance() or QApplication([])
 class MapTests(unittest.TestCase):
     def setUp(self):
         self.w = Workspace()
-        self.a = Asset("大厅", "map.pdf", 200, 100, page=2, cell_mm=50, cell_px=100)
+        self.a = Asset("大厅", "map.pdf", 200, 100, page=2, calibration=Calibration(100, 50))
         self.w.assets[self.a.id] = self.a
         self.layer = Layer(self.a.id, 50, 25)
         self.w.scene.layers.append(self.layer)

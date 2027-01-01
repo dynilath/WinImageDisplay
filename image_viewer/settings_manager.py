@@ -1,117 +1,81 @@
-"""设置数据模型与 JSON 持久化管理。"""
+"""旧版 settings.json 的只读迁移。迁移标记与素材一起写入 workspace.json。"""
 
 import json
-import os
+import math
 import re
-from dataclasses import dataclass, field, asdict
-from typing import List, Optional
+from dataclasses import fields
+from pathlib import Path
+
+import pymupdf
+from PyQt5.QtGui import QImageReader
+
+from .pdf_selector import FULL_DPI
+from .workspace import Asset, Calibration, SingleView
 
 
-@dataclass
-class ViewSettings:
-    """单组视图设置：记录图片、缩放、位置、锁定与校准状态。"""
-
-    name: str = "未命名"
-    image_path: str = ""
-    scale: float = 1.0
-    offset_x: float = 0.0
-    offset_y: float = 0.0
-    rotation: float = 0.0
-    lock_zoom: bool = False
-    lock_pan: bool = False
-    lock_rotation: bool = False
-    # 校准结果：图片像素对应现实长度 (mm/px)
-    image_mm_per_px: float = 0.0
-    # 校准结果：屏幕 DPI (px/英寸)
-    screen_dpi: float = 0.0
-    # 校准是否已完成
-    calibrated: bool = False
-    pdf_page: int = -1
+def _entries(group, folders, parents=()):
+    for item in group.get("items", []):
+        yield parents, item
+    for child in group.get("groups", []):
+        path = (*parents, child.get("name") or "分组")
+        if list(path) not in folders:
+            folders.append(list(path))
+        yield from _entries(child, folders, path)
 
 
-@dataclass
-class SettingsGroup:
-    """树状分组节点，可包含子分组与设置项。"""
-
-    name: str = "分组"
-    groups: List["SettingsGroup"] = field(default_factory=list)
-    items: List[ViewSettings] = field(default_factory=list)
-
-
-class SettingsManager:
-    """管理整个设置树，并持久化到 JSON 文件。"""
-
-    def __init__(self, config_path: Optional[str] = None):
-        if config_path is None:
-            # 默认存放到用户目录下，便于打包后也能写入
-            base = os.path.join(os.path.expanduser("~"), ".image_display")
-            os.makedirs(base, exist_ok=True)
-            config_path = os.path.join(base, "settings.json")
-        self.config_path = config_path
-        self.root: SettingsGroup = SettingsGroup(name="根")
-        self.load()
-
-    # ---------- 持久化 ----------
-    def load(self):
-        """从 JSON 文件加载设置树。"""
-        if not os.path.exists(self.config_path):
-            self.root = SettingsGroup(name="根")
-            return
+def source_info(path, page):
+    """只读尺寸，不为迁移加载整张地图。未知的多页 PDF 等待首次使用时选页。"""
+    if not Path(path).is_file():
+        return page, 0, 0
+    if path.lower().endswith(".pdf"):
         try:
-            with open(self.config_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            self.root = self._dict_to_group(data)
-        except Exception:
-            self.root = SettingsGroup(name="根")
+            with pymupdf.open(path) as doc:
+                if page < 0 and len(doc) == 1:
+                    page = 0
+                if not 0 <= page < len(doc):
+                    return -1, 0, 0
+                scale = FULL_DPI / 72
+                size = (doc[page].rect * pymupdf.Matrix(scale, scale)).irect
+                return page, size.width, size.height
+        except (RuntimeError, ValueError, OSError):
+            return page, 0, 0
+    size = QImageReader(path).size()
+    return (-1, size.width(), size.height()) if not size.isEmpty() else (-1, 0, 0)
 
-    def save(self):
-        """保存设置树到 JSON 文件。"""
-        data = self._group_to_dict(self.root)
-        os.makedirs(os.path.dirname(self.config_path), exist_ok=True)
-        with open(self.config_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
 
-    # ---------- 序列化辅助 ----------
-    def _group_to_dict(self, group: SettingsGroup) -> dict:
-        return {
-            "name": group.name,
-            "groups": [self._group_to_dict(g) for g in group.groups],
-            "items": [asdict(i) for i in group.items],
-        }
+def migrate_settings(workspace, path):
+    """每条视图记录单独保留。即使用户后来移除素材，也不再从备份中导入。"""
+    if workspace.legacy_imported or not path.exists():
+        return 0
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    assets = {}
+    sizes = {}
+    folders = list(workspace.folders)
+    for group, item in _entries(data, folders):
+        source = item["image_path"]
+        name = item.get("name") or Path(source).name or "未命名"
+        page = -1
+        if source.lower().endswith(".pdf"):
+            page = int(item.get("pdf_page", -1))
+            if page < 0:
+                match = re.search(r"[（(]\s*第\s*(\d+)\s*页\s*[)）]\s*$", name)
+                if match:
+                    page = int(match[1]) - 1
+        key = source, page
+        if key not in sizes:
+            sizes[key] = source_info(source, page)
+        page, width, height = sizes[key]
+        view = SingleView(**{f.name: item[f.name] for f in fields(SingleView) if f.name in item})
+        asset = Asset(name, source, width, height, page, group=list(group), view=view)
+        mm_per_px = float(item.get("image_mm_per_px", 0))
+        if math.isfinite(mm_per_px) and mm_per_px > 0:
+            dpi = float(item.get("screen_dpi", 0))
+            dpi = dpi if math.isfinite(dpi) and dpi > 0 else 96
+            asset.cell_px = 50.8 / mm_per_px
+            asset.calibration = Calibration(asset.cell_px, 50.8 * dpi / 25.4)
+        assets[asset.id] = asset
 
-    def _dict_to_group(self, data: dict) -> SettingsGroup:
-        group = SettingsGroup(name=data.get("name", "分组"))
-        for gd in data.get("groups", []):
-            group.groups.append(self._dict_to_group(gd))
-        for item in data.get("items", []):
-            if "pdf_page" not in item and item.get("image_path", "").lower().endswith(".pdf"):
-                page = re.search(r"\(第(\d+)页\)$", item.get("name", ""))
-                if page:
-                    item["pdf_page"] = int(page[1]) - 1
-            group.items.append(ViewSettings(**item))
-        return group
-
-    # ---------- 树操作 ----------
-    def add_group(self, parent: SettingsGroup, name: str) -> SettingsGroup:
-        """在 parent 下新建分组，返回新分组。"""
-        new_group = SettingsGroup(name=name)
-        parent.groups.append(new_group)
-        self.save()
-        return new_group
-
-    def add_item(self, group: SettingsGroup, item: ViewSettings):
-        """在 group 下添加设置项。"""
-        group.items.append(item)
-        self.save()
-
-    def remove_item(self, group: SettingsGroup, item: ViewSettings):
-        """从 group 移除设置项。"""
-        if item in group.items:
-            group.items.remove(item)
-            self.save()
-
-    def remove_group(self, parent: SettingsGroup, group: SettingsGroup):
-        """从 parent 移除子分组。"""
-        if group in parent.groups:
-            parent.groups.remove(group)
-            self.save()
+    workspace.assets.update(assets)
+    workspace.folders = folders
+    workspace.legacy_imported = True
+    return len(assets)

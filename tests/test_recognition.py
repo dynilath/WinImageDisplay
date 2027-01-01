@@ -6,12 +6,14 @@ import unittest
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 import numpy as np
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import QPointF, Qt
 from PyQt5.QtGui import QPainter, QPixmap
 from PyQt5.QtWidgets import QApplication
 
+from image_viewer.asset_editor import AssetEditor
 from image_viewer.grid_detection import detect_grid, estimate_grid
 from image_viewer.wall_detection import detect_walls, find_walls
+from image_viewer.workspace import Asset, Calibration
 
 app = QApplication.instance() or QApplication([])
 
@@ -95,3 +97,51 @@ class RecognitionTests(unittest.TestCase):
         image[5:8] = 0
         self.assertGreater(len(find_walls(image, 12, 75, 1, 1.5)), 500)
         self.assertEqual(find_walls(image, 12, 75, 1, None), [[0, 6.5, 900, 6.5]])
+
+    def test_box_scan_translates_grid_and_walls_back_to_page(self):
+        page = QPixmap(800, 940)
+        page.fill(Qt.white)
+        painter = QPainter(page)
+        painter.drawPixmap(0, 0, printed_grid(pitch=24))
+        painter.fillRect(80, 0, 6, 370, Qt.black)
+        painter.drawPixmap(117, 486, printed_grid())
+        painter.fillRect(307, 486, 6, 397, Qt.black)
+        painter.end()
+        editor = AssetEditor(Asset("page", "", 800, 940), page)
+        editor.actions["scan"].trigger()
+        editor._gesture("scan", QPointF(634, 883), QPointF(117, 486))
+        self.assertFalse(editor.actions["scan"].isChecked())
+        self.assertEqual(editor.preview.tool, "pan")
+        self.assertEqual(editor.asset.cell_px, 40)
+        self.assertEqual((editor.asset.grid.origin_x, editor.asset.grid.origin_y), (9, 24))
+        self.assertTrue(editor.clear_scan.isEnabled())
+        editor._detect()
+        self.assertEqual(editor.asset.walls, [[310, 486, 310, 883]])
+        editor._detect()
+        self.assertEqual(len(editor.asset.walls), 1)
+        editor._clear_scan()
+        self.assertTrue(editor.preview.scan_area.isEmpty())
+        self.assertEqual(editor.asset.cell_px, 40)
+        editor.reject()
+
+    def test_editor_preview_preserves_calibration_and_original_asset(self):
+        asset = Asset("test", "", 517, 397, cell_px=73, calibration=Calibration(73, 116))
+        editor = AssetEditor(asset, printed_grid())
+        editor._auto_grid()
+        self.assertEqual(editor.asset.cell_px, 40)
+        self.assertEqual(editor.asset.calibration, Calibration(73, 116))
+        self.assertEqual((editor.asset.grid.origin_x, editor.asset.grid.origin_y), (12, 18))
+        self.assertTrue(editor.preview.show_primary)
+        self.assertFalse(editor.asset.grid.enabled)
+        editor.show()
+        app.processEvents()
+        self.assertFalse(editor.preview.grab().isNull())
+        editor.reject()
+        self.assertEqual(asset.cell_px, 73)
+        blank = QPixmap(517, 397)
+        blank.fill(Qt.white)
+        editor = AssetEditor(asset, blank)
+        editor._auto_grid()
+        self.assertEqual(editor.asset, asset)
+        self.assertFalse(editor.preview.show_primary)
+        editor.reject()

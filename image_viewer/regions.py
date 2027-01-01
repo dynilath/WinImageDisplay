@@ -8,7 +8,7 @@ def layer_transform(layer, asset):
     t = QTransform()
     t.translate(layer.x, layer.y)
     t.rotate(layer.rotation)
-    t.scale(asset.mm_per_px, asset.mm_per_px)
+    t.scale(asset.display_scale, asset.display_scale)
     t.translate(-asset.width / 2, -asset.height / 2)
     return t
 

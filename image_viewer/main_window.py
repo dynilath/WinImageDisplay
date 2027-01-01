@@ -4,8 +4,9 @@ from copy import deepcopy
 from pathlib import Path
 
 from PyQt5.QtCore import Qt
+from PyQt5.QtGui import QKeySequence
 from PyQt5.QtWidgets import (
-    QAction, QActionGroup, QComboBox, QHBoxLayout, QInputDialog, QLabel,
+    QAction, QActionGroup, QHBoxLayout, QLabel,
     QListWidget, QMainWindow, QMessageBox, QPushButton, QTabWidget, QVBoxLayout, QWidget,
 )
 
@@ -13,10 +14,10 @@ from . import __version__
 from .asset_library import AssetLibrary
 from .image_window import ImageWindow
 from .scene_canvas import SceneCanvas
-from .settings_manager import SettingsManager
-from .settings_tree_widget import ROLE_ITEM, SettingsTreeWidget
+from .scene_manager import SceneManager
+from .settings_manager import migrate_settings
 from .updates import UpdateButton
-from .workspace import Scene, Workspace
+from .workspace import SingleView, Workspace
 
 
 class MainWindow(QMainWindow):
@@ -25,7 +26,11 @@ class MainWindow(QMainWindow):
         directory = Path(directory or Path.home() / ".image_display")
         self.path = directory / "workspace.json"
         self.workspace = Workspace.load(self.path)
-        self.settings_manager = SettingsManager(str(directory / "settings.json"))
+        try:
+            migrated = migrate_settings(self.workspace, directory / "settings.json")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            migrated = 0
+            QMessageBox.warning(self, "旧配置未迁移", f"请检查 settings.json，原文件已保留。\n{exc}")
         self._image_windows = []
         self._window_counter = 0
         self.unsaved = False
@@ -34,17 +39,20 @@ class MainWindow(QMainWindow):
         self.canvas = SceneCanvas(self.workspace)
         self.canvas.changed.connect(self._record)
         self.canvas.view_changed.connect(self._save)
-        self.canvas.measured.connect(self._calibrate)
         self.canvas.files_dropped.connect(self._drop_files)
+        self.canvas.asset_dropped.connect(self._place)
         self._build_sidebar()
         self._build_toolbar()
         self.hint = QLabel()
-        self.scale = QLabel()
         self.saved = QLabel()
         self.statusBar().addWidget(self.hint, 1)
-        self.statusBar().addPermanentWidget(self.scale)
         self.statusBar().addPermanentWidget(self.saved)
         self._load_scene()
+        if migrated and not self.unsaved:
+            self.statusBar().showMessage(f"已迁移 {migrated} 条单图配置到素材库", 8000)
+        if self.library.archive_errors:
+            QMessageBox.warning(self, "部分素材未能保存副本", "请保留这些素材的原文件。\n"
+                                + "\n".join(self.library.archive_errors[:10]))
 
     def _build_sidebar(self):
         central = QWidget()
@@ -62,6 +70,7 @@ class MainWindow(QMainWindow):
                 border-radius: 5px; padding: 5px 6px;
             }
             #sidebar QPushButton:hover, #sidebar QToolButton:hover { background: #e1eff9; }
+            #sidebar QPushButton:disabled { color: #8799a7; background: #f3f6f9; }
             #sidebar QPushButton#import { color: white; background: #11679e; padding: 8px; }
             #sidebar QPushButton#import:hover { background: #09578a; }
             #sidebar QTabWidget::pane { background: white; border: 1px solid #cedae4; }
@@ -70,29 +79,34 @@ class MainWindow(QMainWindow):
             #sidebar QListWidget { background: white; border: none; color: #183448; outline: none; }
             #sidebar QListWidget::item { padding: 7px 2px; border-radius: 5px; }
             #sidebar QListWidget::item:selected { background: #e1eff9; color: #075887; }
+            #sidebar QTreeWidget { background: white; border: none; color: #183448; outline: none; }
+            #sidebar QTreeWidget::item { padding: 4px 0; }
+            #sidebar QTreeWidget::item:selected { background: #e1eff9; color: #075887; }
         """)
         content.addWidget(self.sidebar)
         content.addWidget(self.canvas, 1)
         side = QVBoxLayout(self.sidebar)
         side.setContentsMargins(10, 12, 10, 10)
         side.setSpacing(10)
-        self.scenes = QComboBox()
-        self.scenes.setMinimumHeight(32)
-        self.scenes.activated.connect(self._switch)
-        side.addWidget(self.scenes)
+        header = QHBoxLayout()
+        side.addLayout(header)
+        self.scene_title = QLabel()
+        self.scene_title.setStyleSheet("font-size: 16px; font-weight: bold; color: #183448")
+        self.scene_title.setMinimumWidth(0)
+        header.addWidget(self.scene_title, 1)
+        self.manage = QPushButton("场景管理")
+        self.manage.setToolTip("浏览场景缩略图 (Ctrl+G)")
+        self.manage.clicked.connect(self._manage_scenes)
+        header.addWidget(self.manage)
 
-        def buttons(layout, entries):
-            row = QHBoxLayout()
-            layout.addLayout(row)
-            for text, callback in entries:
-                button = QPushButton(text)
-                button.clicked.connect(callback)
-                row.addWidget(button)
-        buttons(side, [("新建场景", self._new_scene), ("重命名", self._rename), ("删除", self._delete)])
         self.tabs = QTabWidget()
         side.addWidget(self.tabs, 1)
-        self.library = AssetLibrary(self.workspace)
+        self.library = AssetLibrary(self.workspace, self.path.parent)
+        self.library.message.connect(lambda text: self.statusBar().showMessage(text, 4000))
+        self.library.open_single.connect(self._open_single)
+        self.library.new_single.connect(self._new_image_window)
         self.library.changed.connect(self._assets_changed)
+        self.library.calibrated.connect(self._show_calibration)
         self.library.place.connect(self._place)
         self.tabs.addTab(self.library, "素材库")
         page = QWidget()
@@ -101,17 +115,23 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.layers)
         self.layers.currentRowChanged.connect(self._select_layer)
         self.canvas.selection.connect(self._highlight)
-        buttons(layout, [("上移", lambda: self._modify(1)), ("下移", lambda: self._modify(-1)),
-                         ("旋转 90°", lambda: self._modify("rotate"))])
-        buttons(layout, [("移除图层", lambda: self._modify("remove")), ("清空迷雾", self._clear_fog)])
+
+        def button(text, callback):
+            control = QPushButton(text)
+            control.clicked.connect(callback)
+            return control
+
+        for controls in (
+            (button("上移", lambda: self._modify(1)), button("下移", lambda: self._modify(-1)),
+             button("旋转 90°", lambda: self._modify("rotate"))),
+            (button("移除图层", lambda: self._modify("remove")),
+             button("清空迷雾", self._clear_fog)),
+        ):
+            row = QHBoxLayout()
+            layout.addLayout(row)
+            for control in controls:
+                row.addWidget(control)
         self.tabs.addTab(page, "场景图层")
-        legacy = QWidget()
-        layout = QVBoxLayout(legacy)
-        self.settings_tree = SettingsTreeWidget(self.settings_manager)
-        self.settings_tree.item_activated.connect(self._restore_settings)
-        layout.addWidget(self.settings_tree)
-        buttons(layout, [("新建单图窗口", self._new_image_window), ("导入为素材", self._import_settings)])
-        self.tabs.addTab(legacy, "单图配置")
         self.updates = UpdateButton(self)
         side.addWidget(self.updates, 0, Qt.AlignLeft)
 
@@ -139,8 +159,8 @@ class MainWindow(QMainWindow):
 
         self.group = QActionGroup(self)
         self.modes = {}
-        for key, label, shortcut in (("pan", "平移", "P"), ("move", "移动图层", "M"),
-                                     ("fog", "框选迷雾", "F"), ("reveal", "点击揭雾", "R")):
+        for key, label, shortcut in (("move", "移动", "M"), ("fog", "框选迷雾", "F"),
+                                     ("reveal", "点击揭雾", "R")):
             a = action(label, lambda checked, mode=key: self._mode(mode), shortcut, True)
             self.group.addAction(a)
             self.modes[key] = a
@@ -148,44 +168,39 @@ class MainWindow(QMainWindow):
         self.undo = action("撤销", lambda: self._history(-1), "Ctrl+Z")
         self.redo = action("重做", lambda: self._history(1), "Ctrl+Y")
         bar.addSeparator()
-        self.fit = action("适应窗口", self.canvas.fit_scene, "Home")
-        self.real = action("物理 1∶1", self.canvas.real_size, "1")
-        screen = action("校准屏幕", lambda: self._mode("screen"), "Ctrl+K", True)
-        self.modes["screen"] = screen
-        self.group.addAction(screen)
         self.lock = action("锁定桌面", self._lock, "L", True)
         action("全屏 F11", self._fullscreen, "F11")
-        new = QAction(self)
-        new.setShortcut("Ctrl+N")
-        new.triggered.connect(self._new_image_window)
-        self.addAction(new)
+        for key, callback in (("Ctrl+N", self._new_image_window), ("Ctrl+G", self._manage_scenes),
+                              (QKeySequence.Paste, self._paste)):
+            shortcut = QAction(self)
+            shortcut.setShortcut(key)
+            shortcut.triggered.connect(callback)
+            self.addAction(shortcut)
+
+    def _paste(self):
+        self.tabs.setCurrentWidget(self.library)
+        self.library.paste()
 
     def _mode(self, mode):
         self.canvas.set_tool(mode)
         self.modes[mode].setChecked(True)
         self.hint.setText({
-            "pan": "拖动平移 · 滚轮缩放 · 双击素材配置标尺和墙",
-            "move": "拖动最上面的图层 · 中键平移 · 在场景图层中调整顺序",
+            "move": "桌面已锁定 · 按 L 解锁" if self.canvas.locked else "左键移动图层 · 拖动空白处或按住中键平移",
             "fog": "拖出黑色矩形 · R 切至揭雾 · Ctrl+Z 撤销",
             "reveal": "点击揭开墙内区域 · F 添加迷雾 · Ctrl+Z 撤销",
-            "screen": "贴着实体尺拖一条线，再输入线段的毫米数",
         }[mode])
 
     def _lock(self, locked):
         self.canvas.locked = locked
         self.lock.setChecked(locked)
-        for action in (self.fit, self.real, self.modes["move"], self.modes["screen"]):
-            action.setEnabled(not locked)
-        if locked and self.canvas.tool in ("move", "screen"):
-            self._mode("pan")
+        self.modes["move"].setEnabled(not locked)
+        if self.canvas.tool == "move":
+            self._mode("move")
         self._save()
 
-    def _calibrate(self, length):
-        mm, ok = QInputDialog.getDouble(self, "校准屏幕", "刚才在实体尺上量出的长度（毫米）", 100, 1, 5000, 2)
-        if ok:
-            self.workspace.screen_dpi = length * 25.4 / mm
-            self.canvas.real_size()
-        self._mode("pan")
+    def _show_calibration(self, key):
+        if not self.unsaved:
+            self.statusBar().showMessage(f"已保存「{self.workspace.assets[key].name}」的棋子尺寸校准", 4000)
 
     def _fullscreen(self):
         entering = not self.canvas.presenting
@@ -207,13 +222,12 @@ class MainWindow(QMainWindow):
             if self.canvas.presenting:
                 self._fullscreen()
             else:
-                self._mode("pan")
+                self._mode("move")
         else:
             super().keyPressEvent(event)
 
     def _save(self):
         self.canvas.store_view()
-        self.scale.setText(f"{self.workspace.scene.zoom:.0%}  ·  {self.workspace.screen_dpi:.1f} DPI    ")
         try:
             self.workspace.save(self.path)
         except (OSError, ValueError) as exc:
@@ -227,14 +241,16 @@ class MainWindow(QMainWindow):
         self.saved.setToolTip(str(self.path))
         self.saved.setText("已保存")
 
+    def _title(self):
+        name = self.workspace.scene.name
+        self.scene_title.setText(self.scene_title.fontMetrics().elidedText(name, Qt.ElideRight, 175))
+        self.scene_title.setToolTip(name)
+        self.setWindowTitle(f"{name}  ·  跑团地图  {__version__}")
+
     def _load_scene(self):
         w = self.workspace
-        self.scenes.clear()
-        self.scenes.addItems([s.name for s in w.scenes])
-        self.scenes.setCurrentIndex(w.active)
-        self.setWindowTitle(f"{w.scene.name}  ·  跑团地图  {__version__}")
+        self._title()
         self.canvas.restore()
-        self._mode("pan")
         self._reset_history()
         self._update_layers()
         self._lock(w.scene.locked)
@@ -244,31 +260,23 @@ class MainWindow(QMainWindow):
             self.workspace.active = index
             self._load_scene()
 
-    def _new_scene(self):
-        w = self.workspace
-        name, ok = QInputDialog.getText(self, "新建场景", "场景名称", text=f"场景 {len(w.scenes)+1}")
-        if ok and name.strip():
-            w.scenes.append(Scene(name.strip()))
-            self._switch(len(w.scenes) - 1)
+    def _manage_scenes(self):
+        dialog = SceneManager(self.workspace, self)
+        current = self.workspace.scene
 
-    def _rename(self):
-        s = self.workspace.scene
-        name, ok = QInputDialog.getText(self, "重命名", "场景名称", text=s.name)
-        if ok and name.strip():
-            s.name = name.strip()
-            self.scenes.setItemText(self.workspace.active, s.name)
-            self.setWindowTitle(f"{s.name}  ·  跑团地图  {__version__}")
-            self._save()
+        def save_changes():
+            nonlocal current
+            if self.workspace.scene is not current:
+                current = self.workspace.scene
+                self._load_scene()
+            else:
+                self._title()
+                self._save()
 
-    def _delete(self):
-        w = self.workspace
-        if QMessageBox.question(self, "删除场景", f"删除「{w.scene.name}」及其探索进度？素材会保留。",
-                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
-            w.scenes.pop(w.active)
-            if not w.scenes:
-                w.scenes.append(Scene())
-            w.active = max(0, w.active - 1)
-            self._load_scene()
+        dialog.changed.connect(save_changes)
+        if dialog.exec_():
+            self._switch(dialog.cards.currentRow())
+        dialog.deleteLater()
 
     def _snapshot(self):
         s = self.workspace.scene
@@ -300,16 +308,25 @@ class MainWindow(QMainWindow):
         self._save()
 
     def _assets_changed(self):
+        for win in self._image_windows:
+            if win.asset_id in self.workspace.assets:
+                win.sync_asset(self.workspace.assets[win.asset_id])
+        for key, pixmap in list(self.canvas.images.items()):
+            if pixmap.isNull():
+                del self.canvas.images[key]
         self.canvas.refresh()
         self._update_layers()
-        self._reset_history()
+        # 移除素材后不能撤销到引用已删除素材的图层。配置和分组不影响撤销。
+        if any(layer.asset_id not in self.workspace.assets
+               for layers, _ in self.history for layer in layers):
+            self._reset_history()
         self._save()
 
-    def _place(self, key):
+    def _place(self, key, point=None):
         if self.canvas.locked:
             self.statusBar().showMessage("按 L 解锁桌面后放置素材", 4000)
-        else:
-            self.canvas.add_asset(key, self.canvas.center)
+        elif self.library.resolve(key):
+            self.canvas.add_asset(key, self.canvas.center if point is None else point)
 
     def _drop_files(self, paths, point):
         for path in paths:
@@ -322,8 +339,8 @@ class MainWindow(QMainWindow):
         self.layers.clear()
         for layer in reversed(self.workspace.scene.layers):
             asset = self.workspace.assets[layer.asset_id]
-            missing = "缺失 · " if self.canvas.images[asset.id].isNull() else ""
-            self.layers.addItem(f"{missing}{asset.name}   {layer.rotation}°")
+            name = ("缺失 · " if self.canvas.images[asset.id].isNull() else "") + asset.name
+            self.layers.addItem(f"{name}   {layer.rotation}°")
         self.layers.blockSignals(False)
         self._highlight(self.canvas.selected)
         self.canvas.update()
@@ -366,42 +383,47 @@ class MainWindow(QMainWindow):
             self.workspace.scene.fog.clear()
             self._record()
 
-    def _import_settings(self):
-        item = self.settings_tree.tree.currentItem()
-        settings = item.data(0, ROLE_ITEM) if item else None
-        if not settings:
-            QMessageBox.information(self, "导入为素材", "请先在配置树中选择一张地图。")
-            return
-        if self.library.import_file(settings.image_path, settings.pdf_page, settings.image_mm_per_px):
-            self.tabs.setCurrentWidget(self.library)
-
     def _new_image_window(self):
         self._window_counter += 1
-        win = ImageWindow(self._window_counter, self.settings_manager, self)
-        win.window_closed.connect(self._on_window_closed)
+        win = ImageWindow(self._window_counter, self)
+        win.setAttribute(Qt.WA_DeleteOnClose)
+        win.window_closed.connect(self._image_windows.remove)
+        win.view_saved.connect(self._save_single)
         self._image_windows.append(win)
         win.show()
         return win
 
-    def _on_window_closed(self, window):
-        if window in self._image_windows:
-            self._image_windows.remove(window)
-        self.settings_tree.refresh_tree()
+    def _open_single(self, key):
+        if self.library.resolve(key):
+            win = self._new_image_window()
+            if not win.load_asset(self.workspace.assets[key]):
+                win.close()
 
-    def _restore_settings(self, vs):
-        if vs.pdf_page < 0 and vs.image_path.lower().endswith(".pdf"):
-            from .pdf_selector import PdfPageSelector
-            dialog = PdfPageSelector(vs.image_path, self)
-            if not dialog.exec_():
+    def _save_single(self, win, calibrated):
+        canvas = win.canvas
+        asset = self.workspace.assets.get(win.asset_id)
+        if win.asset_id and not asset:
+            return  # 素材已在另一个窗口中移除。
+        if asset is None:
+            asset = win.asset
+            if not self.library.archive(asset, canvas.pixmap):
                 return
-            vs.pdf_page = dialog.selected_page
-        win = self._new_image_window()
-        win._source_settings = vs
-        win.load_settings(vs.image_path, vs.scale, vs.offset_x, vs.offset_y, vs.rotation,
-                          vs.lock_zoom, vs.lock_pan, vs.lock_rotation, vs.image_mm_per_px,
-                          vs.screen_dpi, vs.calibrated, vs.pdf_page)
+            win.asset_id = asset.id
+        asset.view = SingleView(
+            scale=canvas.scale, offset_x=canvas.offset.x(), offset_y=canvas.offset.y(),
+            rotation=canvas.rotation, lock_zoom=canvas.lock_zoom, lock_pan=canvas.lock_pan,
+            lock_rotation=canvas.lock_rotation,
+        )
+        self.library.update_asset(asset, canvas.pixmap)
+        if calibrated:
+            self._show_calibration(asset.id)
 
     def closeEvent(self, event):
+        if not self.library.close_editors():
+            event.ignore()
+            return
+        for w in list(self._image_windows):
+            w.close()
         if self.unsaved:
             self._save()
             if self.unsaved and QMessageBox.question(
@@ -409,6 +431,4 @@ class MainWindow(QMainWindow):
                     QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                 event.ignore()
                 return
-        for w in list(self._image_windows):
-            w.close()
         super().closeEvent(event)

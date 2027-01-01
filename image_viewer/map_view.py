@@ -7,11 +7,11 @@ from PyQt5.QtGui import QColor, QPainter, QPen, QTransform
 from PyQt5.QtWidgets import QWidget
 
 
-def paint_grid(painter, asset, clip):
+def paint_grid(painter, asset, clip, *, primary=False):
     grid = asset.grid
-    if not grid.enabled or clip.isEmpty():
+    if (not primary and not grid.enabled) or clip.isEmpty():
         return
-    step = asset.cell_px / grid.divisions
+    step = asset.cell_px if primary else asset.play_cell_px
     # 按可见范围绘制，避免缩略预览时大量亚像素线条叠成色块。
     transform = painter.worldTransform()
     if math.hypot(transform.m11(), transform.m12()) * step < 2:
@@ -22,13 +22,16 @@ def paint_grid(painter, asset, clip):
         return
     painter.save()
     painter.setClipPath(clip)
-    color = QColor(grid.color)
-    color.setAlphaF(grid.opacity / 100)
-    painter.setPen(QPen(color, 0))
+    if primary:
+        painter.setPen(QPen(QColor("#00eaff"), 0, Qt.DashLine))
+    else:
+        color = QColor(grid.color)
+        color.setAlphaF(grid.opacity / 100)
+        painter.setPen(QPen(color, 0))
 
     def positions(origin, low, high):
         for i in range(math.ceil((low - origin) / step), math.floor((high - origin) / step) + 1):
-            if not grid.only_subdivisions or i % grid.divisions:
+            if primary or grid.divisions == 1 or not grid.only_subdivisions or i % grid.divisions:
                 yield origin + i * step
 
     for x in positions(grid.origin_x, bounds.left(), bounds.right()):
@@ -46,7 +49,6 @@ class MapView(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.center = QPointF()
-        self.scale = 1.0
         self.locked = False
         self.start = self.end = None
         self.tool = "pan"
@@ -59,7 +61,7 @@ class MapView(QWidget):
     def set_tool(self, tool):
         self.start = self.end = None
         self.tool = tool
-        cursor = {"pan": Qt.OpenHandCursor, "move": Qt.SizeAllCursor,
+        cursor = {"pan": Qt.OpenHandCursor, "move": Qt.ArrowCursor if self.locked else Qt.SizeAllCursor,
                   "reveal": Qt.PointingHandCursor}.get(tool, Qt.CrossCursor)
         self.setCursor(cursor)
         self.update()
@@ -74,23 +76,13 @@ class MapView(QWidget):
     def to_model(self, pos):
         return self.transform().inverted()[0].map(QPointF(pos))
 
-    def fit(self, bounds):
-        if bounds.isEmpty() or self.locked:
-            return
-        self.center = bounds.center()
-        self.scale = min(self.width() / bounds.width(), self.height() / bounds.height()) * 0.94
-        self.view_changed.emit()
-        self.update()
+    @property
+    def scale(self):
+        return 1.0
 
-    def wheelEvent(self, event):
-        if self.locked or self.start is not None or not event.angleDelta().y():
-            return
-        pos = event.position()
-        anchor = self.to_model(pos)
-        self.scale = min(500, max(0.001, self.scale * 1.15 ** (event.angleDelta().y() / 120)))
-        self.center += anchor - self.to_model(pos)
-        self.view_changed.emit()
-        self.update()
+    def _begin_move(self, point):
+        """按下时确定拖动目标。未命中时，本次拖动始终平移视口。"""
+        return False
 
     def mousePressEvent(self, event):
         if self.start is not None:
@@ -105,10 +97,10 @@ class MapView(QWidget):
         if self.locked and (self._pan or self.tool == "move"):
             return
         self.start = self.end = event.localPos()
+        if not self._pan and self.tool == "move":
+            self._pan = not self._begin_move(self.to_model(self.start))
         if self._pan:
             self.setCursor(Qt.ClosedHandCursor)
-        elif self.tool == "move":
-            self.gesture.emit("select", self.to_model(self.start), self.to_model(self.start))
         self.update()
 
     def _drag(self, pos):
@@ -145,8 +137,31 @@ class MapView(QWidget):
         if self.start is None or self._pan or self.tool == "move":
             return
         painter.setPen(QPen(QColor("#57e6ff"), 2, Qt.DashLine))
-        if self.tool in ("fog", "box"):
+        if self.tool in ("fog", "box", "scan", "crop"):
             painter.setBrush(QColor(0, 0, 0, 160) if self.tool == "fog" else Qt.NoBrush)
             painter.drawRect(QRectF(self.start, self.end).normalized())
-        elif self.tool in ("wall", "ruler", "screen"):
+        elif self.tool in ("wall", "ruler"):
             painter.drawLine(self.start, self.end)
+
+
+class ZoomableMapView(MapView):
+    """只有素材预览和校准工具允许缩放。"""
+    scale = 1.0
+
+    def fit(self, bounds):
+        if bounds.isEmpty() or self.locked:
+            return
+        self.center = bounds.center()
+        self.scale = min(self.width() / bounds.width(), self.height() / bounds.height()) * 0.94
+        self.view_changed.emit()
+        self.update()
+
+    def wheelEvent(self, event):
+        if self.locked or self.start is not None or not event.angleDelta().y():
+            return
+        pos = event.position()
+        anchor = self.to_model(pos)
+        self.scale = min(500, max(0.001, self.scale * 1.15 ** (event.angleDelta().y() / 120)))
+        self.center += anchor - self.to_model(pos)
+        self.view_changed.emit()
+        self.update()

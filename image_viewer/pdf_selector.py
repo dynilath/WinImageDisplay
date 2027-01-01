@@ -1,153 +1,134 @@
-"""PDF 页面选择对话框：展示各页缩略图，选择某一页作为图片嵌入。"""
+"""PDF 导入。默认渲染整页，也可单独提取页面中的位图。"""
 
-import os
+from hashlib import sha256
+from math import log2
+from pathlib import Path
+
 import pymupdf as fitz
-
-from PyQt5.QtCore import Qt, QSize, pyqtSignal
-from PyQt5.QtGui import QPixmap, QImage, QFont, QPainter, QColor, QPen
+from PyQt5.QtCore import QSize, Qt, QTimer
+from PyQt5.QtGui import QColor, QIcon, QImage, QPainter, QPixmap
 from PyQt5.QtWidgets import (
-    QDialog,
-    QVBoxLayout,
-    QHBoxLayout,
-    QScrollArea,
-    QWidget,
-    QLabel,
-    QPushButton,
-    QGridLayout,
-    QFrame,
-    QSizePolicy,
-    QMessageBox,
-    QApplication,
+    QAbstractItemView, QDialog, QHBoxLayout, QLabel, QListView, QListWidget, QListWidgetItem,
+    QMessageBox, QPushButton, QTabWidget, QVBoxLayout,
 )
 
+from .workspace import Asset
 
-# 缩略图像素宽高
-THUMB_WIDTH = 200
-THUMB_HEIGHT = 260
-ZOOM_DPI = 72  # pymupdf 渲染 dpi，值越大越清晰
-# 大图渲染 dpi（确认页的最终分辨率）
+
 FULL_DPI = 200
+THUMB = QSize(192, 184)
 
 
-class PageThumbnail(QFrame):
-    """单个 PDF 页面的缩略图卡片。"""
+def _rgb_image(pix):
+    if pix.colorspace is None:
+        raise ValueError("图片没有颜色信息")
+    if pix.colorspace.n != 3:
+        pix = fitz.Pixmap(fitz.csRGB, pix)
+    fmt = QImage.Format_RGBA8888_Premultiplied if pix.alpha else QImage.Format_RGB888
+    return QImage(pix.samples, pix.width, pix.height, pix.stride, fmt)
 
-    clicked = pyqtSignal(int)
 
-    def __init__(self, page_num: int, pixmap: QPixmap, parent=None):
-        super().__init__(parent)
-        self.page_num = page_num
-        self._selected = False
-        self.setFixedSize(THUMB_WIDTH + 16, THUMB_HEIGHT + 36)
-        self.setCursor(Qt.PointingHandCursor)
-        self.setFrameShape(QFrame.Box)
-        self.setStyleSheet("PageThumbnail { border: 2px solid transparent; border-radius: 6px; }")
+def _page_pixmap(page, dpi):
+    if dpi is None:
+        zoom = min(THUMB.width() / page.rect.width, THUMB.height() / page.rect.height)
+    else:
+        zoom = dpi / 72
+    return QPixmap.fromImage(_rgb_image(page.get_pixmap(matrix=fitz.Matrix(zoom, zoom))))
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(4, 4, 4, 4)
-        layout.setSpacing(4)
 
-        # 缩略图
-        self.img_label = QLabel()
-        self.img_label.setFixedSize(THUMB_WIDTH, THUMB_HEIGHT - 20)
-        self.img_label.setAlignment(Qt.AlignCenter)
-        self.img_label.setStyleSheet("background: #2a2a2a; border-radius: 4px;")
-        scaled = pixmap.scaled(
-            THUMB_WIDTH - 8,
-            THUMB_HEIGHT - 28,
-            Qt.KeepAspectRatio,
-            Qt.SmoothTransformation,
-        )
-        self.img_label.setPixmap(scaled)
-        layout.addWidget(self.img_label, alignment=Qt.AlignCenter)
+def _images(page):
+    # 读取实际绘制的图片块，包含行内图片。使用完整边界，保留被页面裁掉的原图部分。
+    data = page.get_text("dict", flags=fitz.TEXT_PRESERVE_IMAGES, clip=fitz.INFINITE_RECT())
+    images = {}
+    for block in data["blocks"]:
+        if block["type"] == 1:
+            # 同页复用的图片只列一次，透明蒙版不同的版本分别保留。
+            key = (sha256(block["image"]).digest(), sha256(block.get("mask") or b"").digest())
+            images.setdefault(key, block)
+    # 地图常和一批装饰小图共用一页，优先展示分辨率高的底图。
+    return sorted(images.values(), key=lambda block: block["width"] * block["height"], reverse=True)
 
-        # 页码
-        num_label = QLabel(f"第 {page_num + 1} 页")
-        num_label.setAlignment(Qt.AlignCenter)
-        f = QFont()
-        f.setPointSize(9)
-        num_label.setFont(f)
-        num_label.setStyleSheet("color: #cccccc;")
-        layout.addWidget(num_label)
 
-    @property
-    def selected(self):
-        return self._selected
+def _image_pixmap(block, *, preview=False):
+    pix = fitz.Pixmap(block["image"])
+    if preview:
+        # 大图先在 MuPDF 中缩小，避免为每张缩略图再分配全尺寸 Qt 位图。
+        ratio = max(pix.width / THUMB.width(), pix.height / THUMB.height())
+        if ratio >= 2:
+            pix.shrink(int(log2(ratio)))
+    image = _rgb_image(pix)
+    if block.get("mask"):
+        mask = QImage.fromData(block["mask"])
+        if mask.isNull():
+            raise ValueError("无法读取透明蒙版")
+        image.setAlphaChannel(mask.convertToFormat(QImage.Format_Grayscale8))
+    if image.isNull():
+        raise ValueError("无法读取图片")
+    return QPixmap.fromImage(image)
 
-    @selected.setter
-    def selected(self, value: bool):
-        self._selected = value
-        if value:
-            self.setStyleSheet(
-                "PageThumbnail { border: 2px solid #0078D4; border-radius: 6px; background: rgba(0,120,212,0.15); }"
-            )
-        else:
-            self.setStyleSheet(
-                "PageThumbnail { border: 2px solid transparent; border-radius: 6px; }"
-            )
 
-    def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            self.clicked.emit(self.page_num)
-        super().mousePressEvent(event)
-
-    def mouseDoubleClickEvent(self, event):
-        # 双击 = 直接确认
-        if event.button() == Qt.LeftButton:
-            self.clicked.emit(self.page_num)
-            # 让父对话框感知"确认"（通过 accept 父级）
-            dlg = self._find_dialog()
-            if dlg:
-                dlg._confirm_page(self.page_num)
-        super().mouseDoubleClickEvent(event)
-
-    def _find_dialog(self):
-        w = self.parent()
-        while w is not None:
-            if isinstance(w, PdfPageSelector):
-                return w
-            w = w.parent()
-        return None
+def _icon(pix):
+    preview = QPixmap(THUMB)
+    preview.fill(QColor("#263442"))
+    scaled = pix.scaled(THUMB, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    painter = QPainter(preview)
+    painter.drawPixmap((preview.width()-scaled.width()) // 2, (preview.height()-scaled.height()) // 2, scaled)
+    painter.end()
+    icon = QIcon(preview)
+    icon.addPixmap(preview, QIcon.Selected)
+    return icon
 
 
 class PdfPageSelector(QDialog):
-    """PDF 页面选择对话框。
-
-    用法::
-
-        dlg = PdfPageSelector("path/to/file.pdf", parent=self)
-        if dlg.exec_() == QDialog.Accepted:
-            pixmap = dlg.selected_pixmap  # QPixmap，所选页的完整分辨率渲染
-    """
-
-    def __init__(self, pdf_path: str, parent=None):
+    def __init__(self, pdf_path, parent=None):
         super().__init__(parent)
-        self._pdf_path = pdf_path
-        self._doc: fitz.Document | None = None
-        self._page_count = 0
-        self._selected_page: int = -1
-        self._selected_pixmap: QPixmap | None = None
-        self._thumbnails: list[PageThumbnail] = []
-
-        self.setWindowTitle(f"选择 PDF 页面 - {os.path.basename(pdf_path)}")
-        self.resize(920, 620)
+        self.setWindowTitle(f"导入 PDF  ·  {Path(pdf_path).name}")
+        self.resize(936, 624)
         self.setMinimumSize(500, 400)
-
+        self.selected_page = -1
+        self.selected_image = None
+        self.selected_pixmap = None
+        self._doc = None
+        self._next_page = [0, 0]
+        self._errors = [0, 0]
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._preview_next)
         try:
             self._doc = fitz.open(pdf_path)
-            self._page_count = len(self._doc)
-        except Exception as e:
-            QMessageBox.critical(self, "错误", f"无法打开 PDF 文件：{e}")
-            self.reject()
+            if self._doc.needs_pass:
+                raise ValueError("请先解锁 PDF 文件。")
+            if not len(self._doc):
+                raise ValueError("PDF 没有页面。")
+        except Exception as exc:
+            self._close_document()
+            QMessageBox.warning(self, "无法打开 PDF", str(exc))
             return
+        self._build_ui()
+        self._switch_mode()
 
+    @classmethod
+    def choose(cls, path, parent):
+        """两个入口共用选择与命名。提取的图片按独立 PNG 入库，不能回退到整页。"""
+        path = Path(path)
+        dialog = cls(str(path), parent)
         try:
-            self._build_ui()
-            self._load_thumbnails()
-        except Exception as e:
+            if dialog.exec_() != QDialog.Accepted or dialog.selected_pixmap is None:
+                return None
+            pix = dialog.selected_pixmap
+            page = dialog.selected_page
+            name = f"{path.stem} · 第 {page + 1} 页"
+            if dialog.selected_image is not None:
+                name += f" · 图片 {dialog.selected_image + 1}"
+                return Asset(name, "", pix.width(), pix.height()), pix
+            return Asset(name, str(path.resolve()), pix.width(), pix.height(), page), pix
+        finally:
+            dialog.deleteLater()
+
+    def _close_document(self):
+        self._timer.stop()
+        if self._doc is not None:
             self._doc.close()
             self._doc = None
-            QMessageBox.critical(self, "错误", f"无法读取 PDF 页面：{e}")
 
     def exec_(self):
         if self._doc is None:
@@ -155,125 +136,149 @@ class PdfPageSelector(QDialog):
         try:
             return super().exec_()
         finally:
-            self._doc.close()
-            self._doc = None
-
-    @property
-    def selected_pixmap(self) -> QPixmap | None:
-        return self._selected_pixmap
-
-    @property
-    def selected_page(self) -> int:
-        return self._selected_page
+            self._close_document()
 
     def _build_ui(self):
+        self.setStyleSheet("""
+            QDialog { background: #f3f6f9; }
+            QLabel, QTabBar::tab { color: #183448; }
+            QTabWidget::pane { border: none; }
+            QTabBar::tab { padding: 9px 18px; border-bottom: 2px solid #cedae4; }
+            QTabBar::tab:selected { color: #11679e; border-color: #11679e; font-weight: bold; }
+            QListWidget { background: transparent; border: none; outline: none; color: #183448; }
+            QListWidget::item { background: white; border: 2px solid #e1e8ee; border-radius: 6px;
+                                padding-top: 5px; }
+            QListWidget::item:hover { border-color: #9bbcd4; }
+            QListWidget::item:selected { background: #e1eff9; border-color: #11679e; color: #075887; }
+            QPushButton { padding: 7px 14px; border: 1px solid #cedae4; border-radius: 5px;
+                          background: white; color: #183448; }
+            QPushButton:hover { background: #e1eff9; }
+            QPushButton#import { background: #11679e; color: white; }
+            QPushButton#import:hover { background: #09578a; }
+            QPushButton#import:disabled { background: #cedae4; color: #617587; }
+        """)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(8)
+        self.tabs = QTabWidget()
+        layout.addWidget(self.tabs, 1)
+        self.pages, self.images = QListWidget(), QListWidget()
+        for cards, label in ((self.pages, "按页导入"), (self.images, "图片模式")):
+            cards.setViewMode(QListView.IconMode)
+            cards.setMovement(QListView.Static)
+            cards.setResizeMode(QListView.Adjust)
+            cards.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+            cards.setSelectionMode(QAbstractItemView.SingleSelection)
+            cards.setIconSize(THUMB)
+            cards.setSpacing(5)
+            cards.setUniformItemSizes(True)
+            cards.itemSelectionChanged.connect(self._selection_changed)
+            cards.itemDoubleClicked.connect(self._on_ok)
+            self.tabs.addTab(cards, label)
+        self.tabs.currentChanged.connect(self._switch_mode)
+        footer = QHBoxLayout()
+        layout.addLayout(footer)
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+        footer.addWidget(self.status, 1)
+        cancel = QPushButton("取消")
+        cancel.clicked.connect(self.reject)
+        cancel.setAutoDefault(False)
+        footer.addWidget(cancel)
+        self._select_btn = QPushButton()
+        self._select_btn.setObjectName("import")
+        self._select_btn.clicked.connect(self._on_ok)
+        self._select_btn.setDefault(True)
+        footer.addWidget(self._select_btn)
 
-        # 顶栏：提示 + 页数
-        header = QHBoxLayout()
-        title = QLabel(f"共 {self._page_count} 页，点击缩略图选择一页嵌入为图片")
-        f = QFont()
-        f.setPointSize(10)
-        title.setFont(f)
-        header.addWidget(title)
-        header.addStretch()
-        select_btn = QPushButton("使用选中页")
-        select_btn.setFixedWidth(100)
-        select_btn.clicked.connect(self._on_ok)
-        select_btn.setEnabled(False)
-        self._select_btn = select_btn
-        header.addWidget(select_btn)
-        layout.addLayout(header)
+    def _switch_mode(self):
+        self._select_btn.setText("导入图片" if self.tabs.currentWidget() is self.images else "导入整页")
+        self._selection_changed()
+        self._progress()
 
-        # 滚动缩略图区
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll.setStyleSheet("QScrollArea { border: none; background: #1a1a1a; }")
+    def _progress(self):
+        mode = self.tabs.currentIndex()
+        total = len(self._doc)
+        done = self._next_page[mode]
+        if done < total:
+            if not self._timer.isActive():
+                self._timer.start(0)
+            message = f"正在读取第 {done + 1} / {total} 页"
+        else:
+            self._timer.stop()
+            if not mode:
+                message = f"共 {total} 页"
+            elif self.images.count():
+                message = f"共 {self.images.count()} 张图片 · 按原始像素导入"
+            else:
+                message = "未找到可提取的图片，请使用「按页导入」。"
+        if self._errors[mode]:
+            message += f"  ·  {self._errors[mode]} 项无法读取"
+        self.status.setText(message)
 
-        container = QWidget()
-        container.setStyleSheet("background: #1a1a1a;")
-        self._grid = QGridLayout(container)
-        self._grid.setSpacing(12)
-        self._grid.setContentsMargins(8, 8, 8, 8)
-
-        scroll.setWidget(container)
-        layout.addWidget(scroll, stretch=1)
-
-        # 底栏
-        bottom = QHBoxLayout()
-        bottom.addStretch()
-        cancel_btn = QPushButton("取消")
-        cancel_btn.clicked.connect(self.reject)
-        bottom.addWidget(cancel_btn)
-        layout.addLayout(bottom)
-
-    def _load_thumbnails(self):
-        if self._doc is None:
+    def _preview_next(self):
+        # 只处理当前标签，每次一页。切换标签时保留缩略图，不保留整份文档的原图数据。
+        mode = self.tabs.currentIndex()
+        number = self._next_page[mode]
+        if self._doc is None or number >= len(self._doc):
             return
+        self._next_page[mode] += 1
+        try:
+            page = self._doc[number]
+            if mode:
+                self._image_previews(page, number)
+            else:
+                self._add_card(_page_pixmap(page, None), number)
+        except Exception:
+            self._errors[mode] += 1
+        self._progress()
 
-        cols = max(1, (self.width() - 40) // (THUMB_WIDTH + 28))
+    def _image_previews(self, page, number):
+        for index, block in enumerate(_images(page)):
+            try:
+                size = (block["width"], block["height"])
+                self._add_card(_image_pixmap(block, preview=True), number, index, size)
+            except Exception:
+                self._errors[1] += 1
 
-        for i in range(self._page_count):
-            # 渲染缩略图
-            pix = self._render_page_to_pixmap(i, ZOOM_DPI)
-            thumb = PageThumbnail(i, pix)
-            thumb.clicked.connect(self._on_thumbnail_clicked)
-            self._thumbnails.append(thumb)
-            row, col = divmod(i, cols)
-            self._grid.addWidget(thumb, row, col, Qt.AlignCenter)
+    def _add_card(self, pix, page, image=None, size=None):
+        text = f"第 {page + 1} 页"
+        if image is not None:
+            text += f" · 图片 {image + 1}\n{size[0]} × {size[1]} px"
+        item = QListWidgetItem(_icon(pix), text)
+        item.setData(Qt.UserRole, (page, image))
+        item.setTextAlignment(Qt.AlignCenter)
+        item.setSizeHint(QSize(210, 202 + (1 if image is None else 2) * self.fontMetrics().height()))
+        self.tabs.currentWidget().addItem(item)
 
-        # 占位伸展
-        total_rows = (self._page_count + cols - 1) // cols
-        for c in range(cols):
-            self._grid.setColumnStretch(c, 1)
+    def _selection_changed(self):
+        items = self.tabs.currentWidget().selectedItems()
+        self.selected_page, self.selected_image = items[0].data(Qt.UserRole) if items else (-1, None)
+        self._select_btn.setEnabled(bool(items))
 
-    def _render_page_to_pixmap(self, page_index: int, dpi: int = ZOOM_DPI) -> QPixmap:
-        """将指定页渲染为 QPixmap。"""
-        page = self._doc.load_page(page_index)
-        # 按 DPI 计算像素矩阵
-        zoom = dpi / 72.0
-        mat = fitz.Matrix(zoom, zoom)
-        pix = page.get_pixmap(matrix=mat)
-        # pix.samples 是 RGB 字节序列
-        img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format_RGB888)
-        return QPixmap.fromImage(img)
-
-    def _on_thumbnail_clicked(self, page_num: int):
-        for t in self._thumbnails:
-            t.selected = (t.page_num == page_num)
-        self._selected_page = page_num
-        self._select_btn.setEnabled(True)
-
-    def _confirm_page(self, page_num: int):
-        """双击直接确认。"""
-        self._selected_page = page_num
-        for t in self._thumbnails:
-            t.selected = (t.page_num == page_num)
+    def _confirm_page(self, page_num):
+        self.selected_page, self.selected_image = page_num, None
         self._on_ok()
 
     def _on_ok(self):
-        if self._selected_page < 0:
+        if self.selected_page < 0:
             return
-        # 渲染最终大图
         try:
-            self._selected_pixmap = self._render_page_to_pixmap(self._selected_page, FULL_DPI)
-        except Exception as e:
-            QMessageBox.critical(self, "错误", f"渲染页面失败：{e}")
+            page = self._doc[self.selected_page]
+            if self.selected_image is None:
+                pix = _page_pixmap(page, FULL_DPI)
+            else:
+                pix = _image_pixmap(_images(page)[self.selected_image])
+            if pix.isNull():
+                raise ValueError("图片为空")
+        except Exception as exc:
+            QMessageBox.warning(self, "导入失败", str(exc))
             return
+        self.selected_pixmap = pix
         self.accept()
 
     @staticmethod
-    def render_page(pdf_path: str, page_index: int = 0, dpi: int = FULL_DPI) -> QPixmap | None:
-        """快捷方法：渲染 PDF 指定页为 QPixmap，无需弹窗。"""
+    def render_page(pdf_path, page_index=0, dpi=FULL_DPI):
         try:
             with fitz.open(pdf_path) as doc:
-                page = doc.load_page(page_index)
-                zoom = dpi / 72.0
-                pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom))
-                img = QImage(pix.samples, pix.width, pix.height, pix.stride, QImage.Format_RGB888)
-                return QPixmap.fromImage(img)
+                return _page_pixmap(doc[page_index], dpi)
         except Exception:
             return None

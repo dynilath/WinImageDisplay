@@ -1,473 +1,221 @@
-"""校准向导：画两条线完成校准——软件自动对齐。
+"""素材双线校准。第一条线跟随地图，第二条线始终以屏幕逻辑像素测量。"""
 
-步骤：
-0. 说明页
-1. 画第一条线（图片中已知现实长度的线段）+ 输入现实长度
-2. 用现实尺子贴屏幕，画第二条线对齐物理物体 → 软件自动对齐
-3. 完成页：显示校准结果
-"""
+from copy import deepcopy
 
-import math
-from typing import Optional
+from PyQt5.QtCore import QLineF, QPointF, QRectF, Qt, QTimer, pyqtSignal
+from PyQt5.QtGui import QColor, QPainter, QPen
+from PyQt5.QtWidgets import QComboBox, QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 
-from PyQt5.QtCore import Qt, QPointF, pyqtSignal
-from PyQt5.QtWidgets import (
-    QWidget,
-    QVBoxLayout,
-    QHBoxLayout,
-    QLabel,
-    QPushButton,
-    QStackedWidget,
-    QDoubleSpinBox,
-    QMessageBox,
-    QSlider,
-)
-
-try:
-    from qfluentwidgets import (
-        PrimaryPushButton,
-        PushButton,
-        SubtitleLabel,
-        BodyLabel,
-        CaptionLabel,
-        TitleLabel,
-        FluentIcon as FIF,
-        InfoBar,
-        InfoBarPosition,
-        Slider,
-    )
-    FLUENT_AVAILABLE = True
-except ImportError:
-    FLUENT_AVAILABLE = False
-    PrimaryPushButton = PushButton = QPushButton
-    SubtitleLabel = BodyLabel = CaptionLabel = TitleLabel = QLabel
-
-    class FIF:
-        pass
-
-    class InfoBar:
-        @staticmethod
-        def warning(**kwargs):
-            pass
-
-    class InfoBarPosition:
-        TOP = 0
-
-    Slider = QSlider
-
-from .image_canvas import ImageCanvas, CalibrationLine
+from .map_view import ZoomableMapView, paint_grid
+from .regions import grid_clip
+from .workspace import Asset, Calibration
 
 
-class WizardPage(QWidget):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.layout_main = QVBoxLayout(self)
-        self.layout_main.setContentsMargins(32, 24, 32, 24)
-        self.layout_main.setSpacing(16)
+class GridSizeBox(QComboBox):
+    """每个印刷格在两个方向上分别包含几枚棋子。"""
+    def __init__(self, divisions):
+        super().__init__()
+        for n in range(1, 21):
+            self.addItem(f"{5*n} 尺   ·   {n} × {n} 格", n)
+        self.setCurrentIndex(divisions - 1)
 
 
-class IntroPage(WizardPage):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        title = TitleLabel("校准向导") if FLUENT_AVAILABLE else QLabel("校准向导")
-        self.layout_main.addWidget(title)
-        intro = (
-            "本向导帮助您建立精确的尺寸映射，使图片上的图形尺寸与现实尺寸对应。\n\n"
-            "校准分两步：\n"
-            "1️⃣ 在图片上画一条线，输入它代表的现实长度（例如图中某格线实际 25mm）。\n\n"
-            "2️⃣ 把一把现实尺子贴到屏幕上，画第二条线对齐尺子上的刻度，长度与第一步"
-            "的现实长度相同。软件自动计算缩放比例使图片与现实1:1对齐。\n\n"
-            "请准备一把现实中的尺子（单位 mm）。"
-        )
-        label = BodyLabel(intro) if FLUENT_AVAILABLE else QLabel(intro)
-        label.setWordWrap(True)
-        self.layout_main.addWidget(label)
-        self.layout_main.addStretch()
-
-
-class DrawLinePage1(WizardPage):
-    """第一步：画线 + 输入现实长度。"""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        title = SubtitleLabel("步骤 1 / 2：画线并输入现实长度") if FLUENT_AVAILABLE else QLabel("步骤 1 / 2：画线并输入现实长度")
-        self.layout_main.addWidget(title)
-
-        guide = BodyLabel(
-            "请在图片上画一条线，对应图片中某个已知现实长度的图形或边。\n"
-            "例如：图中某条边实际 100mm，就沿着它画一条线，然后输入 100。"
-        ) if FLUENT_AVAILABLE else QLabel(
-            "请在图片上画一条线，对应图片中某个已知现实长度的图形或边。\n"
-            "例如：图中某条边实际 100mm，就沿着它画一条线，然后输入 100。"
-        )
-        guide.setWordWrap(True)
-        self.layout_main.addWidget(guide)
-
-        self.status_label = CaptionLabel("请在上方图片区域拖动画一条线") if FLUENT_AVAILABLE else QLabel("请在上方图片区域拖动画一条线")
-        self.layout_main.addWidget(self.status_label)
-
-        row = QHBoxLayout()
-        row.setSpacing(8)
-        lbl = BodyLabel("现实长度：") if FLUENT_AVAILABLE else QLabel("现实长度：")
-        self.length_spin = QDoubleSpinBox()
-        self.length_spin.setRange(0.001, 999999.0)
-        self.length_spin.setDecimals(3)
-        self.length_spin.setSuffix(" mm")
-        self.length_spin.setValue(100.0)
-        self.length_spin.setEnabled(False)
-        row.addWidget(lbl)
-        row.addWidget(self.length_spin, 1)
-        row.addStretch()
-        self.layout_main.addLayout(row)
-
-        self.px_label = CaptionLabel("画的线长度：—") if FLUENT_AVAILABLE else QLabel("画的线长度：—")
-        self.layout_main.addWidget(self.px_label)
-        self.layout_main.addStretch()
-
-    def set_line(self, line: CalibrationLine, scale: float):
-        self.length_spin.setEnabled(True)
-        self.px_label.setText(f"图片像素：{line.length_px():.2f}px  屏幕像素：{line.length_screen_px(scale):.2f}px")
-        self.status_label.setText("✅ 已画线，请输入现实长度后点击「下一步」。")
-
-    def get_real_length_mm(self) -> float:
-        return self.length_spin.value()
-
-    def reset(self):
-        self.length_spin.setEnabled(False)
-        self.length_spin.setValue(100.0)
-        self.px_label.setText("画的线长度：—")
-        self.status_label.setText("请在上方图片区域拖动画一条线")
-
-
-class DrawLinePage2(WizardPage):
-    """第二步：画第二条线（对齐屏幕上的物理物体），软件自动对齐。"""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        title = SubtitleLabel("步骤 2 / 2：用尺子量屏幕画线") if FLUENT_AVAILABLE else QLabel("步骤 2 / 2：用尺子量屏幕画线")
-        self.layout_main.addWidget(title)
-
-        guide = BodyLabel(
-            "请将现实尺子贴到屏幕上，沿尺子画一条线，长度与第一步输入的现实长度相同。\n"
-            "软件将自动计算缩放比例，使图片上的图形与现实尺寸 1:1 对应。"
-        ) if FLUENT_AVAILABLE else QLabel(
-            "请将现实尺子贴到屏幕上，沿尺子画一条线，长度与第一步输入的现实长度相同。\n"
-            "软件将自动计算缩放比例，使图片上的图形与现实尺寸 1:1 对应。"
-        )
-        guide.setWordWrap(True)
-        self.layout_main.addWidget(guide)
-
-        self.status_label = CaptionLabel("请在上方沿尺子画第二条线") if FLUENT_AVAILABLE else QLabel("请在上方沿尺子画第二条线")
-        self.layout_main.addWidget(self.status_label)
-
-        self.compare_label = BodyLabel("") if FLUENT_AVAILABLE else QLabel("")
-        self.compare_label.setWordWrap(True)
-        self.layout_main.addWidget(self.compare_label)
-
-        self.layout_main.addStretch()
-
-    def set_canvas(self, canvas: ImageCanvas):
-        self._canvas = canvas
-
-    def set_line2(self, line: CalibrationLine):
-        self._line2 = line
-        self._update_compare()
-
-    def _update_compare(self):
-        if not hasattr(self, "_line2") or not hasattr(self, "_line1") or not self._canvas:
-            return
-        len1 = self._line1.length_screen_px(self._canvas.scale)
-        len2 = self._line2.length_screen_px(self._canvas.scale)
-        self.status_label.setText("✅ 线已画好，点击「下一步」自动对齐。")
-
-        # 计算自动对齐后的缩放比
-        if self._line1.length_px() > 0:
-            target_scale = (self._line2.length_px() / self._line1.length_px()) * self._canvas.scale
-            scale_pct = target_scale / self._canvas.scale * 100
-            text = (
-                f"线1(图片): {len1:.1f}px → {self._line1_real_mm:.1f}mm（现实）\n"
-                f"线2(屏幕): {len2:.1f}px → {self._line1_real_mm:.1f}mm（现实）\n"
-                f"自动缩放: {scale_pct:.0f}%（即 {target_scale*100:.1f}% 原始尺寸）"
-            )
+def _draw_reference(painter, line, circle=False):
+    """外伸的刻度在实体底座遮住直径线时也能看到。"""
+    painter.save()
+    painter.resetTransform()
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setBrush(Qt.NoBrush)
+    color = QColor("#ffce54" if circle else "#42edff")
+    for ink, width in ((QColor(0, 0, 0, 195), 4), (color, 2)):
+        painter.setPen(QPen(ink, width))
+        painter.drawLine(line)
+        if circle:
+            center, radius = line.center(), line.length() / 2
+            painter.drawEllipse(center, radius, radius)
+            for direction in (QPointF(1, 0), QPointF(-1, 0), QPointF(0, 1), QPointF(0, -1)):
+                painter.drawLine(center + direction * radius, center + direction * (radius + 10))
         else:
-            text = f"线1(图片): {len1:.1f}px  线2(屏幕): {len2:.1f}px"
-        self.compare_label.setText(text)
-
-    def set_line1_and_mm(self, line1: CalibrationLine, real_mm: float):
-        self._line1 = line1
-        self._line1_real_mm = real_mm
-
-    def reset(self):
-        self._line2 = None
-        self.status_label.setText("请在上方沿尺子画第二条线")
-        self.compare_label.setText("")
+            for point in (line.p1(), line.p2()):
+                painter.drawEllipse(point, 4, 4)
+    painter.restore()
 
 
-class ResultPage(WizardPage):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        title = TitleLabel("校准完成") if FLUENT_AVAILABLE else QLabel("校准完成")
-        self.layout_main.addWidget(title)
-        self.result_label = BodyLabel("") if FLUENT_AVAILABLE else QLabel("")
-        self.result_label.setWordWrap(True)
-        self.result_label.setTextFormat(Qt.RichText)
-        self.layout_main.addWidget(self.result_label)
-        self.layout_main.addStretch()
+class CalibrationCanvas(ZoomableMapView):
+    measured = pyqtSignal()
 
-    def set_result(self, mm_per_px: float, screen_dpi: float):
-        text = (
-            "<h3>✅ 校准成功</h3>"
-            f"<p><b>图片比例：</b> 1 图片像素 = {mm_per_px:.6f} mm</p>"
-            f"<p><b>屏幕 DPI：</b> {screen_dpi:.2f} px/英寸</p>"
-            "<hr><p>现在图片按当前缩放显示时，尺寸与现实1:1对应。</p>"
-        )
-        self.result_label.setText(text)
+    def __init__(self, pixmap, asset):
+        super().__init__()
+        self.pixmap = pixmap
+        self.asset = deepcopy(asset) if asset else Asset("", "", pixmap.width(), pixmap.height())
+        self.bounds = QRectF(pixmap.rect())
+        self.clip = grid_clip(self.asset)
+        self.material = QLineF()
+        self.diameter = QLineF()
+        self.set_tool("ruler")
+        self.gesture.connect(self._measure)
 
+    def screen_step(self, enabled):
+        if enabled:
+            self.asset.cell_px = self.material.length()
+            grid = self.asset.grid
+            grid.origin_x = self.material.x1() % self.asset.cell_px
+            grid.origin_y = self.material.y1() % self.asset.cell_px
+        self.locked = enabled
+        self.set_tool("diameter" if enabled else "ruler")
+        self.diameter = QLineF()
+        self.update()
 
-class CalibrationWizard(QWidget):
-    """校准向导。"""
+    def to_model(self, pos):
+        if self.tool == "diameter":
+            return QPointF(pos)
+        return super().to_model(pos)
 
-    calibration_done = pyqtSignal(float, float)
-
-    STEP_INTRO = 0
-    STEP_LINE1 = 1
-    STEP_LINE2 = 2
-    STEP_RESULT = 3
-
-    def __init__(self, image_path: str = "", scale: float = 1.0,
-                 offset_x: float = 0.0, offset_y: float = 0.0,
-                 rotation: float = 0.0, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("校准向导")
-        self.setWindowModality(Qt.ApplicationModal)
-        self.resize(900, 680)
-
-        self._line1: Optional[CalibrationLine] = None
-        self._line1_real_mm: float = 0.0
-        self._line2: Optional[CalibrationLine] = None
-        self._image_mm_per_px: float = 0.0
-        self._screen_dpi: float = 0.0
-
-        # 独立画布
-        self.canvas = ImageCanvas()
-        if image_path:
-            self.canvas.load_image(image_path)
-            if scale > 0:
-                self.canvas.scale = scale
-                self.canvas.offset = QPointF(offset_x, offset_y)
-                self.canvas.rotation = rotation
-
-        self._build_ui()
-        self._connect_signals()
-        self._go_to_step(self.STEP_INTRO)
-
-    def _build_ui(self):
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-
-        canvas_container = QWidget()
-        cl = QVBoxLayout(canvas_container)
-        cl.setContentsMargins(12, 12, 12, 4)
-        cl.setSpacing(4)
-        self.canvas.setParent(canvas_container)
-        cl.addWidget(self.canvas)
-
-        self.step_indicator = QLabel("")
-        self.step_indicator.setAlignment(Qt.AlignCenter)
-        self.step_indicator.setStyleSheet("QLabel { background: #f0f0f0; color: #333; padding: 6px; border-radius: 4px; }")
-        cl.addWidget(self.step_indicator)
-        layout.addWidget(canvas_container, 1)
-
-        bottom = QWidget()
-        bl = QVBoxLayout(bottom)
-        bl.setContentsMargins(0, 0, 0, 0)
-
-        self.stacked = QStackedWidget()
-        self.page_intro = IntroPage()
-        self.page_line1 = DrawLinePage1()
-        self.page_line2 = DrawLinePage2()
-        self.page_result = ResultPage()
-        self.stacked.addWidget(self.page_intro)
-        self.stacked.addWidget(self.page_line1)
-        self.stacked.addWidget(self.page_line2)
-        self.stacked.addWidget(self.page_result)
-        bl.addWidget(self.stacked)
-
-        btn_row = QHBoxLayout()
-        btn_row.setContentsMargins(32, 12, 32, 20)
-        btn_row.setSpacing(10)
-
-        self.btn_prev = PushButton("上一步") if FLUENT_AVAILABLE else QPushButton("上一步")
-        self.btn_prev.clicked.connect(self._prev_step)
-        self.btn_redraw = PushButton("重新画线") if FLUENT_AVAILABLE else QPushButton("重新画线")
-        self.btn_redraw.clicked.connect(self._redraw)
-        self.btn_cancel = PushButton("取消") if FLUENT_AVAILABLE else QPushButton("取消")
-        self.btn_cancel.clicked.connect(self._cancel)
-        self.btn_next = PrimaryPushButton("下一步") if FLUENT_AVAILABLE else QPushButton("下一步")
-        self.btn_next.clicked.connect(self._next_step)
-        self.btn_finish = PrimaryPushButton("完成") if FLUENT_AVAILABLE else QPushButton("完成")
-        self.btn_finish.clicked.connect(self._finish)
-        self.btn_finish.hide()
-
-        btn_row.addWidget(self.btn_prev)
-        btn_row.addWidget(self.btn_redraw)
-        btn_row.addStretch()
-        btn_row.addWidget(self.btn_cancel)
-        btn_row.addWidget(self.btn_next)
-        btn_row.addWidget(self.btn_finish)
-        bl.addLayout(btn_row)
-        layout.addWidget(bottom)
-
-    def _connect_signals(self):
-        self.canvas.line_drawn.connect(self._on_line_drawn)
-        self.canvas.view_changed.connect(self._on_view_changed)
-
-    def _on_view_changed(self):
-        if self.stacked.currentIndex() == self.STEP_LINE2:
-            self.page_line2._update_compare()
-
-    def _go_to_step(self, step: int):
-        self.stacked.setCurrentIndex(step)
-        if step == self.STEP_INTRO:
-            self.canvas.mode = ImageCanvas.MODE_VIEW
-            self.canvas.hint_text = ""
-            self.canvas.clear_calibration_lines()
-            self._line1 = None
-            self._line2 = None
-            self.page_line1.reset()
-            self.page_line2.reset()
-            self.btn_prev.hide()
-            self.btn_next.show()
-            self.btn_next.setText("开始校准")
-            self.btn_finish.hide()
-            self.btn_redraw.hide()
-            self.step_indicator.setText("校准向导 · 0 / 2")
-        elif step == self.STEP_LINE1:
-            self.canvas.mode = ImageCanvas.MODE_DRAW
-            self.canvas.hint_text = "👆 步骤1：在图片上画一条对应已知现实长度的线"
-            self.canvas.clear_calibration_lines()
-            self.page_line1.reset()
-            self.btn_prev.show()
-            self.btn_next.show()
-            self.btn_next.setText("下一步")
-            self.btn_next.setEnabled(False)
-            self.btn_finish.hide()
-            self.btn_redraw.show()
-            self.btn_redraw.setEnabled(False)
-            self.step_indicator.setText("校准向导 · 1 / 2 · 画第一条线")
-        elif step == self.STEP_LINE2:
-            self.canvas.mode = ImageCanvas.MODE_DRAW
-            self.canvas.hint_text = "👆 步骤2：用尺子贴屏幕，画第二条线"
-            if self._line1:
-                self.canvas.set_calibration_lines([self._line1])
-            self.page_line2.reset()
-            self.page_line2.set_line1_and_mm(self._line1, self._line1_real_mm)
-            self.page_line2.set_canvas(self.canvas)
-            self.btn_prev.show()
-            self.btn_next.show()
-            self.btn_next.setText("下一步")
-            self.btn_next.setEnabled(False)
-            self.btn_finish.hide()
-            self.btn_redraw.show()
-            self.btn_redraw.setEnabled(False)
-            self.step_indicator.setText("校准向导 · 2 / 2 · 画第二条线")
-        elif step == self.STEP_RESULT:
-            self.canvas.mode = ImageCanvas.MODE_VIEW
-            self.canvas.hint_text = ""
-            self._compute_result()
-            self.page_result.set_result(self._image_mm_per_px, self._screen_dpi)
-            self.btn_prev.show()
-            self.btn_next.hide()
-            self.btn_finish.show()
-            self.btn_redraw.hide()
-            self.step_indicator.setText("校准向导 · 完成")
-
-    def _prev_step(self):
-        idx = self.stacked.currentIndex()
-        if idx > 0:
-            self._go_to_step(idx - 1)
-
-    def _next_step(self):
-        idx = self.stacked.currentIndex()
-        if idx == self.STEP_INTRO:
-            if not self.canvas.has_image:
-                if FLUENT_AVAILABLE:
-                    InfoBar.warning(title="提示", content="请先打开一张图片。", parent=self, duration=3000, position=InfoBarPosition.TOP)
-                else:
-                    QMessageBox.warning(self, "提示", "请先打开一张图片。")
+    def _measure(self, mode, a, b):
+        line = QLineF(a, b)
+        if mode == "ruler":
+            if (line.length() * self.scale < 3 or not self.bounds.contains(a)
+                    or not self.bounds.contains(b)):
                 return
-            self._go_to_step(self.STEP_LINE1)
-        elif idx == self.STEP_LINE1:
-            self._line1_real_mm = self.page_line1.get_real_length_mm()
-            self._go_to_step(self.STEP_LINE2)
-        elif idx == self.STEP_LINE2:
-            self._go_to_step(self.STEP_RESULT)
+            self.material = line
+        elif mode == "diameter" and line.length() >= 5:
+            self.diameter = line
+        else:
+            return
+        self.measured.emit()
+        self.update()
 
-    def _cancel(self):
-        self.canvas.mode = ImageCanvas.MODE_VIEW
-        self.canvas.hint_text = ""
-        self.canvas.clear_calibration_lines()
-        self.close()
+    def wheelEvent(self, event):
+        if self.tool != "diameter":
+            super().wheelEvent(event)
+        elif not self.diameter.isNull():
+            # 放好棋子后可逐像素微调，圆心保持在底座中心。
+            line = self.diameter
+            radius = max(2.5, line.length() / 2 + event.angleDelta().y() / 240)
+            delta = (line.p2() - line.p1()) * (radius / line.length())
+            self.diameter = QLineF(line.center() - delta, line.center() + delta)
+            self.update()
 
-    def _finish(self):
-        self.calibration_done.emit(self._image_mm_per_px, self._screen_dpi)
-        self.close()
+    def paint_map(self, painter):
+        screen = self.tool == "diameter"
+        dragging = self.start is not None and not self._pan
+        painter.save()
+        if screen and not dragging and not self.diameter.isNull():
+            # 把第一枚棋子放进起点旁的 5 尺小格，不能把整幅原格压进圆内。
+            painter.resetTransform()
+            painter.translate(self.diameter.center())
+            step = self.asset.play_cell_px
+            scale = self.diameter.length() / step
+            painter.scale(scale, scale)
+            anchor = self.material.p1()
+            dx = -1 if self.material.dx() < -step/2 or anchor.x()+step > self.bounds.width() else 1
+            dy = -1 if self.material.dy() < -step/2 or anchor.y()+step > self.bounds.height() else 1
+            painter.translate(-anchor - QPointF(dx, dy) * (step/2))
+        elif screen:
+            painter.setOpacity(0.25)
+        painter.drawPixmap(0, 0, self.pixmap)
+        if screen and not dragging and not self.diameter.isNull():
+            paint_grid(painter, self.asset, self.clip)
+            # 在黄圈外标出完整小格，便于在纸面格线很浅时核对棋子。
+            painter.resetTransform()
+            side = self.diameter.length()
+            box = QRectF(0, 0, side, side)
+            box.moveCenter(self.diameter.center())
+            painter.setBrush(Qt.NoBrush)
+            for ink, width in ((QColor(0, 0, 0, 155), 3), (QColor("#42edff"), 1)):
+                painter.setPen(QPen(ink, width))
+                painter.drawRect(box)
+        painter.restore()
+        if screen:
+            line = QLineF(self.start, self.end) if dragging else self.diameter
+            if not line.isNull():
+                _draw_reference(painter, line, circle=True)
+        elif not dragging and not self.material.isNull():
+            _draw_reference(painter, self.transform().map(self.material))
 
-    def _redraw(self):
-        idx = self.stacked.currentIndex()
-        if idx == self.STEP_LINE1:
-            self._line1 = None
-            self.page_line1.reset()
-            self.canvas.clear_calibration_lines()
-            self.btn_next.setEnabled(False)
-            self.btn_redraw.setEnabled(False)
-        elif idx == self.STEP_LINE2:
-            self._line2 = None
-            self.page_line2.reset()
-            if self._line1:
-                self.canvas.set_calibration_lines([self._line1])
-            self.btn_next.setEnabled(False)
-            self.btn_redraw.setEnabled(False)
 
-    def _on_line_drawn(self, line: CalibrationLine):
-        idx = self.stacked.currentIndex()
-        if idx == self.STEP_LINE1:
-            self._line1 = line
-            self.canvas.set_calibration_lines([line])
-            self.page_line1.set_line(line, self.canvas.scale)
-            self.btn_next.setEnabled(True)
-            self.btn_redraw.setEnabled(True)
-        elif idx == self.STEP_LINE2:
-            self._line2 = line
-            lines = [l for l in [self._line1, line] if l is not None]
-            self.canvas.set_calibration_lines(lines)
-            self.page_line2.set_line2(line)
-            self.btn_next.setEnabled(True)
-            self.btn_redraw.setEnabled(True)
+class CalibrationWizard(QDialog):
+    def __init__(self, pixmap, asset=None, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("棋子尺寸校准" + (f"  ·  {asset.name}" if asset else ""))
+        self.resize(960, 680)
+        self.calibration = None
+        root = QVBoxLayout(self)
+        self.title = QLabel()
+        self.title.setStyleSheet("font-weight: bold; font-size: 16px")
+        self.hint = QLabel()
+        self.hint.setWordWrap(True)
+        root.addWidget(self.title)
+        root.addWidget(self.hint)
+        self.canvas = CalibrationCanvas(pixmap, asset)
+        sizes = QHBoxLayout()
+        sizes.addWidget(QLabel("原图每格"))
+        self.grid_size = GridSizeBox(self.canvas.asset.grid.divisions)
+        self.grid_size.currentIndexChanged.connect(self._size_changed)
+        sizes.addWidget(self.grid_size)
+        sizes.addWidget(QLabel("每个小格放一枚 5 尺棋子"))
+        sizes.addStretch()
+        root.addLayout(sizes)
+        self.canvas.measured.connect(self._update_step)
+        root.addWidget(self.canvas, 1)
+        row = QHBoxLayout()
+        root.addLayout(row)
+        self.back = QPushButton("上一步")
+        self.back.clicked.connect(lambda: self._step(False))
+        row.addWidget(self.back)
+        row.addStretch()
+        cancel = QPushButton("取消")
+        cancel.clicked.connect(self.reject)
+        row.addWidget(cancel)
+        self.next = QPushButton()
+        self.next.setDefault(True)
+        self.next.clicked.connect(self._advance)
+        row.addWidget(self.next)
+        self._update_step()
+        QTimer.singleShot(0, self._fit)
 
-    def _compute_result(self):
-        """计算校准结果。
+    def _fit(self):
+        self.canvas.fit(self.canvas.bounds)
 
-        第一步: image_mm_per_px = 现实 mm / 图片像素
-        第二步: screen_ppmm = 线2屏幕像素 / 现实 mm（线2贴尺子画的）
-        screen_dpi = screen_ppmm * 25.4
-        """
-        if self._line1 and self._line1_real_mm > 0:
-            self._image_mm_per_px = self._line1_real_mm / self._line1.length_px()
-        if self._line1 and self._line2 and self._line1_real_mm > 0:
-            screen_px = self._line2.length_screen_px(self.canvas.scale)
-            screen_ppmm = screen_px / self._line1_real_mm
-            self._screen_dpi = screen_ppmm * 25.4
+    def _size_changed(self):
+        grid = self.canvas.asset.grid
+        grid.divisions = self.grid_size.currentData()
+        grid.enabled = grid.divisions > 1
+        self.canvas.update()
 
-    @property
-    def image_mm_per_px(self) -> float:
-        return self._image_mm_per_px
+    def _step(self, screen):
+        self.canvas.screen_step(screen)
+        self._update_step()
 
-    @property
-    def screen_dpi(self) -> float:
-        return self._screen_dpi
+    def _update_step(self):
+        c = self.canvas
+        screen = c.tool == "diameter"
+        self.back.setEnabled(screen)
+        if screen:
+            self.title.setText("2 / 2    画屏幕参考线")
+            self.hint.setText("沿棋子底座直径拖动，让黄圈贴合外沿。青框表示一个 5 尺格。松开后可用滚轮微调。")
+            self.next.setText("应用校准")
+            self.next.setEnabled(not c.diameter.isNull())
+        else:
+            self.title.setText("1 / 2    画素材参考线")
+            self.hint.setText("从原图格线交点拖到相邻交点，量完整一格。10 尺地图也画一整格。可滚轮缩放、中键平移或重画。")
+            self.next.setText("下一步")
+            self.next.setEnabled(not c.material.isNull())
 
-    @property
-    def is_calibrated(self) -> bool:
-        return self._image_mm_per_px > 0 and self._screen_dpi > 0
+    def _advance(self):
+        c = self.canvas
+        if c.tool == "ruler" and not c.material.isNull():
+            self._step(True)
+        elif not c.diameter.isNull():
+            self.calibration = Calibration(c.material.length(), c.diameter.length())
+            self.accept()
+
+
+def calibrate(pixmap, asset, parent):
+    dialog = CalibrationWizard(pixmap, asset, parent)
+    dialog.setWindowModality(Qt.WindowModal)
+    result = dialog.calibration if dialog.exec_() else None
+    if result and asset is not None:
+        asset.grid = dialog.canvas.asset.grid
+    dialog.deleteLater()
+    return result
