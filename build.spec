@@ -9,9 +9,7 @@ a = Analysis(
     ['main.py'],
     pathex=[os.path.abspath('.')],
     binaries=[],
-    datas=[
-        # 包含 qfluentwidgets 资源（如果需要）
-    ],
+    datas=[('resources/icon.ico', 'resources')],
     hiddenimports=[
         # 确保这些模块被打包
         'qfluentwidgets',
@@ -60,5 +58,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=None,  # 可指定 icon='resources/icon.ico'
+    icon='resources/icon.ico',
 )

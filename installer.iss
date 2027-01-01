@@ -18,6 +18,7 @@ OutputBaseFilename=ImageDisplay-Setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=resources\icon.ico
 UninstallDisplayIcon={app}\ImageDisplay.exe
 
 [Files]
