@@ -142,7 +142,27 @@ $version = .\.venv\Scripts\python.exe -c "from image_viewer import __version__; 
 ISCC.exe "/DAppVersion=$version" installer.iss
 ```
 
-- [Windows 构建工作流](.github/workflows/release.yml) 在 PR、main 分支推送和手动运行时执行测试、打包、安装校验和离屏启动检查。下载构建产物可用 Actions 的 `windows-setup`。
-- 正式发布时更新 `image_viewer/__init__.py` 的版本号，提交更改，推送对应的 `v主版本.次版本.修订号` 标签，例如 `v1.1.0`。标签和代码版本一致且构建通过后，工作流才会用 GitHub Actions 的 `GITHUB_TOKEN` 创建 [GitHub Release](https://github.com/dynilath/WinImageDisplay/releases)，上传 `ImageDisplay-Setup.exe`。仓库需允许 Actions 写入 contents。
+[Windows 构建工作流](.github/workflows/release.yml) 在 PR、推送 `main` 或 `release` 以及手动运行时执行测试、打包、安装校验和离屏启动检查。可从 Actions 下载 `windows-setup`。**只有推送 `release` 分支会发布正式版**，手动运行或推送标签不会发版。
+
+### 从 main 发布
+
+1. 在 `main` 的 [image_viewer/__init__.py](image_viewer/__init__.py) 中设置 `__version__`，例如 `1.1.0`。每次新发版使用更高的版本号。提交并推送到 `main`，确认构建通过。
+2. 让 `release` 快进到要发布的提交。该提交必须已在 `main` 的历史中，允许落后于 `main`。不要在 `release` 单独提交或创建合并提交。
+
+已推送 `main` 后，在本地推进 `release`。首次推送会创建同名远端分支并触发发布。
+
+```powershell
+git switch release
+git merge --ff-only main
+git push -u origin release
+git switch main
+```
+
+如果只发布较早的提交，把 `git merge --ff-only main` 中的 `main` 换成该提交的完整 SHA。请确保目标提交已包含这份工作流。工作流会在构建通过后，[按本次构建的版本号和提交自动创建标签](https://cli.github.com/manual/gh_release_create)（如 `v1.1.0`），生成发行说明并将 `ImageDisplay-Setup.exe` 上传到 [GitHub Releases](https://github.com/dynilath/WinImageDisplay/releases)。仓库需允许发布任务的 `GITHUB_TOKEN` 写入 `contents`。
+
+若构建期间 `release` 已前移，旧构建会跳过发布。重复运行同一已发布版本不会覆盖安装包。版本号回退或标签已指向其他提交时，先在 `main` 上更新版本号，再推进 `release`。
+
+### 应用内更新
+
 - Windows 打包版默认启动后在后台检查更新，可从「版本与更新」关闭或手动检查。源码运行仅支持手动检查并打开发布页。自动更新依赖匿名可访问的 [GitHub 最新正式版接口](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)，仓库地址在 `image_viewer/updates.py` 中配置。
 - 确认更新后下载安装包，校验文件大小和 GitHub 提供的 SHA-256。缺少摘要、校验失败或当前场景保存失败时中止安装。通过后使用 [Inno Setup 的静默安装参数](https://jrsoftware.org/inno-setup/documentation/topic_setupcmdline.htm) 安装并重启应用。安装包未配置发布者代码签名，校验依赖 GitHub 的发行数据。直接运行单文件版时，更新也会安装到当前用户的程序目录，旧的独立 EXE 会保留。
