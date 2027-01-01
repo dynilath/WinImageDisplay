@@ -16,6 +16,8 @@ from .image_window import ImageWindow
 from .scene_canvas import SceneCanvas
 from .scene_manager import SceneManager
 from .settings_manager import migrate_settings
+from .spell_effects import spell_name
+from .spell_library import SpellLibrary
 from .updates import UpdateButton
 from .workspace import SingleView, Workspace
 
@@ -132,6 +134,10 @@ class MainWindow(QMainWindow):
             for control in controls:
                 row.addWidget(control)
         self.tabs.addTab(page, "场景图层")
+        self.spells = SpellLibrary()
+        self.spells.place.connect(self._place_spell)
+        self.spells.apply.connect(self._edit_spell)
+        self.tabs.addTab(self.spells, "法术范围")
         self.updates = UpdateButton(self)
         side.addWidget(self.updates, 0, Qt.AlignLeft)
 
@@ -317,7 +323,7 @@ class MainWindow(QMainWindow):
         self.canvas.refresh()
         self._update_layers()
         # 移除素材后不能撤销到引用已删除素材的图层。配置和分组不影响撤销。
-        if any(layer.asset_id not in self.workspace.assets
+        if any(layer.asset_id not in self.workspace.assets and not layer.spell
                for layers, _ in self.history for layer in layers):
             self._reset_history()
         self._save()
@@ -327,6 +333,22 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("按 L 解锁桌面后放置素材", 4000)
         elif self.library.resolve(key):
             self.canvas.add_asset(key, self.canvas.center if point is None else point)
+
+    def _place_spell(self, spell, angle):
+        if self.canvas.locked:
+            self.statusBar().showMessage("按 L 解锁桌面后放置法术范围", 4000)
+            return
+        self.canvas.add_spell(spell, angle, self.canvas.center)
+
+    def _edit_spell(self, spell, angle):
+        if self.canvas.locked:
+            self.statusBar().showMessage("按 L 解锁桌面后编辑法术范围", 4000)
+            return
+        if self.canvas.selected >= 0:
+            layer = self.workspace.scene.layers[self.canvas.selected]
+            if layer.spell and (layer.spell, layer.rotation) != (spell, angle):
+                layer.spell, layer.rotation = spell, angle
+                self._record()
 
     def _drop_files(self, paths, point):
         for path in paths:
@@ -338,14 +360,19 @@ class MainWindow(QMainWindow):
         self.layers.blockSignals(True)
         self.layers.clear()
         for layer in reversed(self.workspace.scene.layers):
-            asset = self.workspace.assets[layer.asset_id]
-            name = ("缺失 · " if self.canvas.images[asset.id].isNull() else "") + asset.name
+            if layer.spell:
+                name = spell_name(layer.spell)
+            else:
+                asset = self.workspace.assets[layer.asset_id]
+                name = ("缺失 · " if self.canvas.images[asset.id].isNull() else "") + asset.name
             self.layers.addItem(f"{name}   {layer.rotation}°")
         self.layers.blockSignals(False)
         self._highlight(self.canvas.selected)
         self.canvas.update()
 
     def _highlight(self, index):
+        layer = self.workspace.scene.layers[index] if index >= 0 else None
+        self.spells.select_layer(layer)
         self.layers.blockSignals(True)
         self.layers.setCurrentRow(self.layers.count() - index - 1 if index >= 0 else -1)
         self.layers.blockSignals(False)

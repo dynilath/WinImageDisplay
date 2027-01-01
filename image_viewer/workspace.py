@@ -116,11 +116,35 @@ class Asset:
 
 
 @dataclass
+class Spell:
+    kind: str
+    feet: int
+    opacity: int = 70
+
+    def __post_init__(self):
+        if (not isinstance(self.kind, str) or self.kind not in SPELLS
+                or type(self.feet) is not int or not 1 <= self.feet <= 1000
+                or type(self.opacity) is not int or not 1 <= self.opacity <= 100):
+            raise ValueError("法术范围参数异常")
+
+
+# 名称、几何形状、默认尺数。按一枚棋子占 5 尺绘制。
+SPELLS = {
+    "circle": ("圆形", "circle", 20), "cone": ("锥形", "cone", 30),
+    "line": ("直线", "line", 60), "square": ("方形", "square", 10),
+    "mist": ("隐雾", "circle", 20), "tentacles": ("黑触手", "circle", 20),
+    "web": ("蛛网", "circle", 20), "fire": ("火墙", "line", 30),
+    "poison": ("毒云", "circle", 20), "darkness": ("黑暗", "circle", 15),
+}
+
+
+@dataclass
 class Layer:
     asset_id: str
     x: float
     y: float
     rotation: int = 0
+    spell: Spell | None = None
 
 
 @dataclass
@@ -187,7 +211,11 @@ class Workspace:
         scenes = []
         for s in data["scenes"]:
             for item in s["layers"]:
-                if item["asset_id"] not in data["assets"] or not data["assets"][item["asset_id"]].ready:
+                if item.get("spell") is not None:
+                    item["spell"] = Spell(**item["spell"])
+                    if item["asset_id"]:
+                        raise ValueError("法术图层不能引用图片")
+                elif item["asset_id"] not in data["assets"] or not data["assets"][item["asset_id"]].ready:
                     raise ValueError("场景素材引用异常")
             s["layers"] = [Layer(**item) for item in s["layers"]]
             s.pop("zoom", None)

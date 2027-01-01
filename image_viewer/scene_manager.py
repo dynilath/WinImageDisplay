@@ -24,6 +24,8 @@ def scene_thumbnail(scene, assets, images, clips):
     if bounds.isEmpty():
         return pixmap
     for layer in scene.layers:
+        if layer.spell:
+            continue
         key = layer.asset_id
         asset = assets[key]
         if key not in images:

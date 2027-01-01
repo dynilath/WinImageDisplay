@@ -44,6 +44,8 @@ def wall_path(asset, frame=False):
 def scene_walls(workspace):
     path = QPainterPath()
     for layer in workspace.scene.layers:
+        if layer.spell:
+            continue
         asset = workspace.assets[layer.asset_id]
         path.addPath(layer_transform(layer, asset).map(wall_path(asset, frame=True)))
     return path

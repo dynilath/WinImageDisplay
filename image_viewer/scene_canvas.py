@@ -1,12 +1,16 @@
 """场景视口。图层以中心点定位，桌面迷雾在所有图层之上绘制。"""
 
+import json
+
 from PyQt5.QtCore import QPointF, QRectF, QSize, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QImageReader, QPainter, QPen, QPixmap
 
 from .map_view import MapView, paint_grid
 from .pdf_selector import FULL_DPI, PdfPageSelector
 from .regions import contours, from_contours, grid_clip, layer_transform, rectangle, reveal
-from .workspace import Layer
+from .spell_effects import SPELL_MIME, draw_spell
+from .spell_grid import spell_bounds, spell_path, spell_transform
+from .workspace import Layer, Spell
 
 ASSET_MIME = "application/x-winimagedisplay-asset"
 
@@ -41,7 +45,8 @@ def layer_bounds(layer, asset):
 def scene_bounds(scene, assets):
     bounds = QRectF()
     for layer in scene.layers:
-        rect = layer_bounds(layer, assets[layer.asset_id])
+        rect = (spell_bounds(scene, assets, layer) if layer.spell
+                else layer_bounds(layer, assets[layer.asset_id]))
         bounds = bounds.united(rect)
     for rings in scene.fog:
         bounds = bounds.united(from_contours(rings).boundingRect())
@@ -51,6 +56,12 @@ def scene_bounds(scene, assets):
 def draw_scene(painter, scene, assets, images, clips, selected=-1):
     """主画布和管理器共用图层顺序、坐标变换、网格裁剪和迷雾。"""
     for layer in scene.layers:
+        if layer.spell:
+            painter.save()
+            painter.setTransform(spell_transform(scene, assets, layer), True)
+            draw_spell(painter, layer.spell, layer.rotation)
+            painter.restore()
+            continue
         asset = assets[layer.asset_id]
         pix = images[asset.id]
         painter.save()
@@ -70,7 +81,10 @@ def draw_scene(painter, scene, assets, images, clips, selected=-1):
         pen.setCosmetic(True)
         painter.setPen(pen)
         layer = scene.layers[selected]
-        painter.drawRect(layer_bounds(layer, assets[layer.asset_id]))
+        if layer.spell:
+            painter.drawPath(spell_path(scene, assets, layer))
+        else:
+            painter.drawRect(layer_bounds(layer, assets[layer.asset_id]))
     for rings in scene.fog:
         painter.fillPath(from_contours(rings), Qt.black)
 
@@ -105,7 +119,7 @@ class SceneCanvas(MapView):
         self.refresh()
 
     def refresh(self):
-        used = {layer.asset_id for layer in self.scene.layers}
+        used = {layer.asset_id for layer in self.scene.layers if not layer.spell}
         self.images = {key: pix for key, pix in self.images.items() if key in used}
         self.clips.clear()
         for key in used:
@@ -121,6 +135,8 @@ class SceneCanvas(MapView):
         self.scene.locked = self.locked
 
     def bounds(self, layer):
+        if layer.spell:
+            return spell_path(self.scene, self.workspace.assets, layer).boundingRect()
         return layer_bounds(layer, self.workspace.assets[layer.asset_id])
 
     def select(self, index):
@@ -133,6 +149,10 @@ class SceneCanvas(MapView):
             return
         self._append(Layer(key, point.x(), point.y()))
 
+    def add_spell(self, spell, angle, point):
+        if not self.locked:
+            self._append(Layer("", point.x(), point.y(), angle, spell))
+
     def _append(self, layer):
         self.scene.layers.append(layer)
         self.refresh()
@@ -142,7 +162,8 @@ class SceneCanvas(MapView):
     def _begin_move(self, point):
         for i in reversed(range(len(self.scene.layers))):
             layer = self.scene.layers[i]
-            if self.bounds(layer).contains(point):
+            shape = spell_path(self.scene, self.workspace.assets, layer) if layer.spell else self.bounds(layer)
+            if shape.contains(point):
                 self.select(i)
                 return True
         self.select(-1)
@@ -179,7 +200,7 @@ class SceneCanvas(MapView):
 
     def dragEnterEvent(self, event):
         data = event.mimeData()
-        if not self.locked and (data.hasFormat(ASSET_MIME) or data.hasUrls()):
+        if not self.locked and (data.hasFormat(ASSET_MIME) or data.hasFormat(SPELL_MIME) or data.hasUrls()):
             event.acceptProposedAction()
 
     def dropEvent(self, event):
@@ -189,6 +210,15 @@ class SceneCanvas(MapView):
         point = self.to_model(event.pos())
         if data.hasFormat(ASSET_MIME):
             self.asset_dropped.emit(bytes(data.data(ASSET_MIME)).decode("ascii", "ignore"), point)
+        elif data.hasFormat(SPELL_MIME):
+            try:
+                params, angle = json.loads(bytes(data.data(SPELL_MIME)))
+                spell = Spell(**params)
+                if not isinstance(angle, int) or not 0 <= angle < 360:
+                    return
+            except (TypeError, ValueError):
+                return
+            self.add_spell(spell, angle, point)
         elif data.hasUrls():
             self.files_dropped.emit([url.toLocalFile() for url in data.urls() if url.isLocalFile()], point)
         event.acceptProposedAction()

@@ -19,7 +19,7 @@ from image_viewer.asset_editor import AssetEditor
 from image_viewer.main_window import MainWindow
 from image_viewer.regions import layer_transform
 from image_viewer.scene_manager import SceneManager, scene_thumbnail
-from image_viewer.workspace import Calibration, Scene, Workspace
+from image_viewer.workspace import SPELLS, Calibration, Scene, Spell, Workspace
 
 app = QApplication.instance() or QApplication([])
 
@@ -199,6 +199,41 @@ class WindowTests(unittest.TestCase):
             c.scale = 0.5
         self.assertNotIn("zoom", json.loads(win.path.read_text(encoding="utf8"))["scenes"][0])
 
+    def test_physical_grid_render_on_different_resolution_maps(self):
+        win, c = self.win, self.win.canvas
+        for pitch, parts, x, label, color in [(100, 1, -215, "左图 · 林地", "#29463d"),
+                                               (160, 2, 215, "右图 · 石厅", "#34455d")]:
+            width, height = 8*pitch//parts, 10*pitch//parts
+            pix = QPixmap(width, height)
+            pix.fill(QColor(color))
+            p = QPainter(pix)
+            for i in range(0, width, pitch):
+                p.fillRect(i, 0, 4, height, QColor("#a1b5bd"))
+            for i in range(0, height, pitch):
+                p.fillRect(0, i, width, 4, QColor("#a1b5bd"))
+            p.end()
+            path = str(self.root / f"{label}.png")
+            self.assertTrue(pix.save(path))
+            key = win.library.import_file(path)
+            asset = win.workspace.assets[key]
+            asset.grid.divisions, asset.grid.enabled = parts, parts == 2
+            asset.grid.color, asset.grid.opacity = "#50e4fc", 100
+            asset.apply_calibration(Calibration(pitch, 50))
+            win.library.update_asset(asset)
+            win._place(key, QPointF(x, 0))
+            win.canvas.add_spell(Spell("circle", 10), 0, QPointF(x, -50))
+            win.canvas.add_spell(Spell("line", 30), 0, QPointF(x-175, 125))
+        self.assertEqual(c.bounds(c.scene.layers[0]).width(), 400)
+        self.assertEqual(c.bounds(c.scene.layers[3]).width(), 400)
+        app.processEvents()
+        img = c.grab().toImage()
+        edge = c.transform().map(QPointF(215-150, -228))
+        ratio = img.devicePixelRatio()
+        self.assertTrue(any(img.pixelColor(round(edge.x()*ratio)+i, round(edge.y()*ratio)).blue() > 230
+                            for i in range(-2, 3)))
+        if os.getenv("MAP_PREVIEW"):
+            win.grab().save("build/physical-grid.png")
+
     def test_v4_zoom_removed_and_subdivision_preserved(self):
         win = self.win
         a = self.add_map()
@@ -221,6 +256,48 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(reopened.workspace.assets[second].grid.divisions, 1)
         self.assertEqual(json.loads((self.root / "workspace.v4.json").read_text(encoding="utf8")), raw)
         self.assertEqual(reopened.workspace, Workspace.load(win.path))
+
+    def test_ten_foot_map_and_five_foot_map_share_play_cells(self):
+        win, c = self.win, self.win.canvas
+        a = self.add_map()
+        a.apply_calibration(Calibration(120, 40))
+        a.grid.origin_x, a.grid.origin_y = 10, 20
+        a.grid.limited = False
+        other = win.library.import_file(a.path)
+        b = win.workspace.assets[other]
+        b.apply_calibration(Calibration(60, 40))
+        win._place(a.id, QPointF(-230, 0))
+        win._place(b.id, QPointF(230, 0))
+        origin = layer_transform(c.scene.layers[0], a).map(QPointF(130, 140))
+        other_origin = layer_transform(c.scene.layers[1], b).map(QPointF(120, 120))
+        self.assertEqual(a.cell_px * a.display_scale, 80)
+        self.assertEqual(b.cell_px * b.display_scale, 40)
+        for point in (origin, other_origin):
+            c.add_spell(Spell("circle", 5), 0, point + QPointF(2, 1))
+            bounds = c.bounds(c.scene.layers[-1])
+            self.assertAlmostEqual(bounds.width(), 80)
+            self.assertAlmostEqual(bounds.height(), 80)
+            self.assertAlmostEqual(bounds.center().x(), point.x())
+            self.assertAlmostEqual(bounds.center().y(), point.y())
+        # 大格的中心也是小格交点，圆心应在这里吸附。
+        c.add_spell(Spell("mist", 10), 0, origin + QPointF(41, 39))
+        spell = c.scene.layers[-1]
+        rect = c.bounds(spell)
+        self.assertAlmostEqual(rect.width(), 160)
+        self.assertAlmostEqual(rect.center().x(), origin.x()+40)
+        self.assertAlmostEqual(rect.center().y(), origin.y()+40)
+        a.grid.enabled = False
+        a.grid.limited = True
+        a.grid.opacity = 0
+        c.refresh()
+        self.assertEqual(c.bounds(spell), rect)
+        self.assertEqual(a.display_scale, 2/3)
+        c.add_spell(Spell("line", 30), 0, origin + QPointF(11, 8))
+        line = c.bounds(c.scene.layers[-1])
+        self.assertAlmostEqual(line.width(), 240)
+        self.assertAlmostEqual(line.height(), 40)
+        self.assertAlmostEqual(line.left(), origin.x()+40)
+        self.assertAlmostEqual(line.top(), origin.y())
 
     def test_switch_printed_size_keeps_piece_scale_in_open_views(self):
         win, lib = self.win, self.win.library
@@ -615,12 +692,103 @@ class WindowTests(unittest.TestCase):
         editor.accept()
         self.assertTrue(win.close())
 
+    def test_spells_drop_edit_undo_save_and_fog(self):
+        win, c, panel = self.win, self.win.canvas, self.win.spells
+        a = self.add_map()
+        win._place(a.id)
+        win.tabs.setCurrentWidget(panel)
+        panel.items.setCurrentRow(list(SPELLS).index("tentacles"))
+        panel.feet.setValue(10)
+        data = panel.items.mimeData(panel.items.selectedItems())
+        pos = QPoint(c.width() // 2 - 120, c.height() // 2)
+        enter = QDragEnterEvent(pos, Qt.CopyAction, data, Qt.LeftButton, Qt.NoModifier)
+        QApplication.sendEvent(c, enter)
+        self.assertTrue(enter.isAccepted())
+        event = QDropEvent(QPointF(pos), Qt.CopyAction, data, Qt.LeftButton, Qt.NoModifier)
+        QApplication.sendEvent(c, event)
+        self.assertTrue(event.isAccepted())
+        layer = c.scene.layers[1]
+        self.assertEqual(layer.spell, Spell("tentacles", 10))
+        self.assertEqual(c.bounds(layer).width(), 200)
+        c._begin_move(QPointF(-29, 90))
+        self.assertEqual(c.selected, 0)  # 圆外、外接矩形内仍选到地图。
+        c.select(1)
+        panel.feet.setValue(15)
+        panel.opacity.setValue(48)
+        panel.angle.setValue(45)
+        panel.update_layer.click()
+        self.assertEqual(layer.spell, Spell("tentacles", 15, 48))
+        win.undo.trigger()
+        self.assertEqual(c.scene.layers[1].spell.feet, 10)
+        win.redo.trigger()
+        self.assertEqual(c.scene.layers[1].rotation, 45)
+        self.assertEqual(Workspace.load(win.path), win.workspace)
+        self.assertFalse(scene_thumbnail(c.scene, win.workspace.assets, {}, {}).isNull())
+        c._gesture("fog", QPointF(-300, -200), QPointF(0, 200))
+        c._gesture("reveal", QPointF(-120, 0), QPointF(-120, 0))
+        self.assertFalse(c.scene.fog)
+        win._lock(True)
+        panel.add.click()
+        self.assertEqual(len(c.scene.layers), 2)
+
+    def test_spell_direction_steps_and_moving_on_grid(self):
+        win, c, panel = self.win, self.win.canvas, self.win.spells
+        a = self.add_map()
+        win._place(a.id)
+        win.tabs.setCurrentWidget(panel)
+        panel.items.setCurrentRow(list(SPELLS).index("cone"))
+        panel.angle.stepDown()
+        self.assertEqual(panel.settings()[1], 315)
+        panel.items.setCurrentRow(list(SPELLS).index("line"))
+        panel.angle.stepDown()
+        panel.feet.setValue(30)
+        self.assertEqual(panel.settings(), (Spell("line", 30), 300))
+        panel.add.click()
+        layer = c.scene.layers[-1]
+        start = c.bounds(layer)
+        self.assertEqual(start.width(), 150)
+        self.assertEqual(start.height(), 250)
+        c._move(QPointF(30, 0))
+        self.assertEqual(c.bounds(layer), start)
+        c._move(QPointF(25, 0))
+        self.assertEqual(c.bounds(layer), start.translated(50, 0))
+        c._gesture("move", QPointF(), QPointF(55, 0))
+        c._begin_move(QPointF(75, 25))
+        self.assertEqual(c.selected, 0)
+        win.undo.trigger()
+        self.assertEqual(c.bounds(c.scene.layers[-1]), start)
+        self.assertEqual(Workspace.load(win.path), win.workspace)
+
+    def test_spell_scale_follows_map_and_calibration(self):
+        win, c = self.win, self.win.canvas
+        a = self.add_map()
+        a.apply_calibration(Calibration(80, 60))
+        win._place(a.id)
+        b = win.library.import_file(a.path)
+        win._place(b, QPointF(1000, 0))
+        c.add_spell(Spell("mist", 20), 0, QPointF())
+        layer = c.scene.layers[-1]
+        self.assertEqual(c.bounds(layer).width(), 480)
+        c._move(QPointF(1000, 0))
+        self.assertEqual(c.bounds(layer).width(), 800)
+        c._gesture("move", QPointF(), QPointF(1000, 0))
+        with patch("image_viewer.asset_library.calibrate", return_value=Calibration(20, 35)):
+            win.library.calibrate(b)
+        self.assertEqual(c.bounds(layer).width(), 280)
+        win._modify("remove")
+        for key, (_, _, feet) in SPELLS.items():
+            c.add_spell(Spell(key, feet), 90, QPointF())
+            self.assertFalse(c.grab().isNull())
+            self.assertFalse(c.bounds(c.scene.layers[-1]).isEmpty())
+            win._modify("remove")
+        self.assertEqual(Workspace.load(win.path), win.workspace)
+
     def test_v3_upgrade_retains_original(self):
         a = self.add_map()
         self.win._place(a.id)
         raw = json.loads(self.win.path.read_text(encoding="utf8"))
         raw["version"] = 3
-        del raw["folders"]
+        del raw["folders"], raw["scenes"][0]["layers"][0]["spell"]
         self.win.path.write_text(json.dumps(raw), encoding="utf8")
         workspace = Workspace.load(self.win.path)
         self.assertEqual(workspace.version, 5)
@@ -729,3 +897,40 @@ class WindowTests(unittest.TestCase):
             other.name, other.group = name, list(folder)
             win.library.update_asset(other)
         win.grab().save("build/folders.png")
+        win.tabs.setCurrentWidget(win.spells)
+        asset.grid.enabled = False
+
+        def preview_grid(width, height, cell):
+            asset.grid.divisions = 1
+            asset.apply_calibration(Calibration(25, cell))
+            asset.width, asset.height = width, height
+            pix = QPixmap(width, height)
+            pix.fill(QColor("#344453"))
+            p = QPainter(pix)
+            p.setPen(QColor("#62707d"))
+            for x in range(0, width+1, 25):
+                p.drawLine(x, 0, x, height)
+            for y in range(0, height+1, 25):
+                p.drawLine(0, y, width, y)
+            p.end()
+            win.canvas.images[asset.id] = pix
+
+        preview_grid(600, 400, 36)
+        for i, kind in enumerate(["mist", "web", "poison", "cone", "fire", "tentacles"]):
+            pt = QPointF((i % 3 - 1) * 288, (i // 3 * 2 - 1) * 144)
+            if kind in ("fire", "cone"):
+                pt -= QPointF(99, 0)
+            win.canvas.add_spell(Spell(kind, 25 if kind in ("fire", "cone") else 15, 78), 0, pt)
+        app.processEvents()
+        win.grab().save("build/spells.png")
+        win.canvas.scene.layers = win.canvas.scene.layers[:1]
+        preview_grid(800, 550, 28)
+        for key, feet, x, y, angle in [
+                ("circle", 5, -13, -6, 0), ("circle", 10, -8, -6, 0), ("circle", 20, 0, -6, 0),
+                ("cone", 15, 6.5, -4.5, 315), ("cone", 15, 12.5, -4.5, 270),
+                ("cone", 30, -14.5, 7.5, 315), ("cone", 30, -4.5, 7.5, 270),
+                ("line", 30, 1.5, 7.5, 270), ("line", 30, 3.5, 7.5, 285),
+                ("line", 30, 6.5, 7.5, 300), ("line", 30, 10.5, 7.5, 315)]:
+            win.canvas.add_spell(Spell(key, feet), angle, QPointF(x*28, y*28))
+        app.processEvents()
+        win.grab().save("build/spell-grid.png")
