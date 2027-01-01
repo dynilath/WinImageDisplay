@@ -25,6 +25,9 @@ env/
 *.swo
 .workbuddy/
 
+# Local copyrighted map fixtures
+/tests/paizo_pdfs/
+
 # OS
 Thumbs.db
 .DS_Store

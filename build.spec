@@ -26,7 +26,6 @@ a = Analysis(
         # 排除不需要的大模块
         'tkinter',
         'matplotlib',
-        'numpy',
         'scipy',
         'pandas',
     ],
