@@ -10,7 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 
-WORKSPACE_VERSION = 5
+WORKSPACE_VERSION = 6
 
 
 def new_id():
@@ -145,6 +145,7 @@ class Layer:
     y: float
     rotation: int = 0
     spell: Spell | None = None
+    locked: bool = False
 
 
 @dataclass

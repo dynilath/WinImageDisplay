@@ -164,6 +164,124 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(c.tool, "move")
         self.assertTrue(win.modes["move"].isChecked())
 
+    def test_drag_skips_locked_maps_and_spells(self):
+        win, c = self.win, self.win.canvas
+        a = self.add_map()
+        win.tabs.setCurrentIndex(1)
+        self.assertFalse(win.layer_lock.isEnabled())
+        win._place(a.id)
+        win._place(a.id)
+        win.layer_lock.click()
+        self.assertEqual(win.layer_lock.text(), "解锁图层")
+        self.assertIn("已锁定", win.layers.item(0).text())
+        c.add_spell(Spell("circle", 10), 0, QPointF())
+        win.layer_lock.click()
+        bottom, top, spell = c.scene.layers
+        self.assertFalse(bottom.locked)
+        self.assertTrue(top.locked and spell.locked)
+        # 侧栏仍能选中锁定层，但不能把它拖走。
+        c._move(QPointF(12, 13))
+        pos = c.rect().center()
+        QTest.mousePress(c, Qt.LeftButton, pos=pos)
+        self.assertEqual(c.selected, 0)
+        QTest.mouseRelease(c, Qt.LeftButton, pos=pos + QPoint(70, -10))
+        self.assertEqual((bottom.x, bottom.y), (70, -10))
+        self.assertEqual((top.x, top.y, spell.x, spell.y), (0, 0, 0, 0))
+        self.assertEqual(c.center, QPointF())
+        self.assertEqual(win.layers.currentRow(), 2)
+        self.assertEqual(Workspace.load(win.path), win.workspace)
+        win.undo.trigger()
+        self.assertEqual(c.scene.layers[0].x, 0)
+        win.undo.trigger()
+        self.assertFalse(c.scene.layers[2].locked)
+        win.redo.trigger()
+        self.assertTrue(c.scene.layers[2].locked)
+        win.layers.setCurrentRow(1)
+        win.layer_lock.click()
+        self.assertFalse(c.scene.layers[1].locked)
+        QTest.mousePress(c, Qt.LeftButton, pos=pos)
+        QTest.mouseRelease(c, Qt.LeftButton, pos=pos + QPoint(15, 9))
+        self.assertEqual(c.selected, 1)
+        self.assertEqual(c.scene.layers[1].x, 15)
+        self.assertEqual(Workspace.load(win.path).scene, c.scene)
+
+    def test_locked_spell_stays_put_when_map_below_moves(self):
+        win, c = self.win, self.win.canvas
+        win._place(self.add_map().id)
+        c.add_spell(Spell("circle", 10), 0, QPointF(12, 15))
+        layer = c.scene.layers[-1]
+        shown = c.bounds(layer)
+        win.layer_lock.click()
+        self.assertEqual(c.bounds(layer), shown)
+        pos = c.rect().center()
+        QTest.mousePress(c, Qt.LeftButton, pos=pos)
+        QTest.mouseRelease(c, Qt.LeftButton, pos=pos + QPoint(16, 8))
+        self.assertEqual(c.selected, 0)
+        self.assertEqual(c.bounds(layer), shown)
+        self.assertEqual(Workspace.load(win.path).scene, c.scene)
+        win.layers.setCurrentRow(0)
+        win.layer_lock.click()
+        self.assertEqual(c.bounds(layer), shown.translated(16, 8))
+
+    def test_background_and_locked_only_drag_pan_without_editing_layers(self):
+        win, c = self.win, self.win.canvas
+        pos = c.rect().center()
+
+        def drag(start, delta, button=Qt.LeftButton):
+            QTest.mousePress(c, button, pos=start)
+            QTest.mouseRelease(c, button, pos=start + delta)
+
+        drag(pos, QPoint(45, -20))
+        self.assertEqual(c.center, QPointF(-45, 20))
+        self.assertFalse(win.undo.isEnabled())
+        a = self.add_map()
+        win._place(a.id, QPointF())
+        win.layer_lock.click()
+        edits = win.index
+        drag(pos, QPoint(30, 15))
+        self.assertEqual(c.center, QPointF(-75, 5))
+        self.assertEqual(c.selected, -1)
+        self.assertFalse(win.layer_lock.isEnabled())
+        self.assertEqual(win.index, edits)
+        drag(pos, QPoint(-30, -15), Qt.MiddleButton)
+        self.assertEqual(c.center, QPointF(-45, 20))
+        win.layers.setCurrentRow(0)
+        win._lock(True)
+        self.assertFalse(win.layer_lock.isEnabled())
+        drag(pos, QPoint(80, 60))
+        self.assertEqual(c.center, QPointF(-45, 20))
+        win._lock(False)
+        self.assertTrue(win.layer_lock.isEnabled())
+        win.layer_lock.click()
+        edits = win.index
+        drag(pos - QPoint(380, 0), QPoint(380, 0))
+        self.assertEqual(c.center, QPointF(-425, 20))
+        self.assertEqual(win.index, edits)
+        self.assertEqual((c.scene.layers[0].x, c.scene.layers[0].y), (0, 0))
+        self.assertEqual(Workspace.load(win.path).scene, c.scene)
+
+    def test_layer_locks_restore_and_v5_defaults(self):
+        win = self.win
+        win._place(self.add_map().id)
+        raw = json.loads(win.path.read_text(encoding="utf8"))
+        raw["version"] = 5
+        del raw["scenes"][0]["layers"][0]["locked"]
+        win.path.write_text(json.dumps(raw), encoding="utf8")
+        restored = MainWindow(self.root)
+        self.addCleanup(restored.close)
+        self.assertFalse(restored.workspace.scene.layers[0].locked)
+        self.assertEqual(json.loads((self.root / "workspace.v5.json").read_text(encoding="utf8")), raw)
+        restored.layers.setCurrentRow(0)
+        restored.layer_lock.click()
+        self.assertTrue(Workspace.load(win.path).scene.layers[0].locked)
+        restored.workspace.scenes.append(Scene("二层"))
+        restored._switch(1)
+        self.assertFalse(restored.layer_lock.isEnabled())
+        restored._switch(0)
+        self.assertTrue(restored.canvas.scene.layers[0].locked)
+        restored.layers.setCurrentRow(0)
+        self.assertEqual(restored.layer_lock.text(), "解锁图层")
+
     def test_scene_has_no_zoom_or_calibration_controls(self):
         win, c = self.win, self.win.canvas
         a = self.add_map()
@@ -233,6 +351,12 @@ class WindowTests(unittest.TestCase):
                             for i in range(-2, 3)))
         if os.getenv("MAP_PREVIEW"):
             win.grab().save("build/physical-grid.png")
+            win.tabs.setCurrentIndex(1)
+            for row in (5, 2):
+                win.layers.setCurrentRow(row)
+                win.layer_lock.click()
+            app.processEvents()
+            win.grab().save("build/layer-lock.png")
 
     def test_v4_zoom_removed_and_subdivision_preserved(self):
         win = self.win
@@ -469,7 +593,7 @@ class WindowTests(unittest.TestCase):
         win = MainWindow(self.root)
         self.addCleanup(win.close)
         self.assertEqual(win.workspace.scene, self.win.workspace.scene)
-        self.assertEqual(win.workspace.version, 5)
+        self.assertEqual(win.workspace.version, 6)
         self.assertEqual(len(win.workspace.assets), 4)
         unchanged, broken, a, b = win.workspace.assets.values()
         self.assertEqual(unchanged.id, original.id)
@@ -791,7 +915,7 @@ class WindowTests(unittest.TestCase):
         del raw["folders"], raw["scenes"][0]["layers"][0]["spell"]
         self.win.path.write_text(json.dumps(raw), encoding="utf8")
         workspace = Workspace.load(self.win.path)
-        self.assertEqual(workspace.version, 5)
+        self.assertEqual(workspace.version, 6)
         self.assertEqual(workspace.scene, self.win.workspace.scene)
         workspace.save(self.win.path)
         self.assertEqual(json.loads((self.root / "workspace.v3.json").read_text(encoding="utf8")), raw)

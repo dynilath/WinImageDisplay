@@ -144,6 +144,17 @@ class SceneCanvas(MapView):
         self.selection.emit(index)
         self.update()
 
+    def toggle_layer_lock(self):
+        if self.locked or self.selected < 0:
+            return
+        layer = self.scene.layers[self.selected]
+        if layer.spell and not layer.locked:
+            # 固定当前实际显示的法术原点，拖动下方地图时不再随网格偏移。
+            transform = spell_transform(self.scene, self.workspace.assets, layer)
+            layer.x, layer.y = transform.dx(), transform.dy()
+        layer.locked = not layer.locked
+        self.changed.emit()
+
     def add_asset(self, key, point):
         if key not in self.workspace.assets or self.locked or not self.workspace.assets[key].ready:
             return
@@ -162,6 +173,8 @@ class SceneCanvas(MapView):
     def _begin_move(self, point):
         for i in reversed(range(len(self.scene.layers))):
             layer = self.scene.layers[i]
+            if layer.locked:
+                continue
             shape = spell_path(self.scene, self.workspace.assets, layer) if layer.spell else self.bounds(layer)
             if shape.contains(point):
                 self.select(i)
@@ -173,8 +186,9 @@ class SceneCanvas(MapView):
         if self.locked or self.selected < 0:
             return
         item = self.scene.layers[self.selected]
-        item.x += delta.x()
-        item.y += delta.y()
+        if not item.locked:
+            item.x += delta.x()
+            item.y += delta.y()
 
     def _gesture(self, mode, a, b):
         if mode == "move" and self.selected >= 0 and a != b:

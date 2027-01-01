@@ -123,10 +123,12 @@ class MainWindow(QMainWindow):
             control.clicked.connect(callback)
             return control
 
+        self.layer_lock = button("锁定图层", self.canvas.toggle_layer_lock)
+        self.layer_lock.setToolTip("拖动时跳过已锁定的图层")
         for controls in (
             (button("上移", lambda: self._modify(1)), button("下移", lambda: self._modify(-1)),
              button("旋转 90°", lambda: self._modify("rotate"))),
-            (button("移除图层", lambda: self._modify("remove")),
+            (self.layer_lock, button("移除图层", lambda: self._modify("remove")),
              button("清空迷雾", self._clear_fog)),
         ):
             row = QHBoxLayout()
@@ -200,6 +202,7 @@ class MainWindow(QMainWindow):
         self.canvas.locked = locked
         self.lock.setChecked(locked)
         self.modes["move"].setEnabled(not locked)
+        self.layer_lock.setEnabled(not locked and self.canvas.selected >= 0)
         if self.canvas.tool == "move":
             self._mode("move")
         self._save()
@@ -365,13 +368,16 @@ class MainWindow(QMainWindow):
             else:
                 asset = self.workspace.assets[layer.asset_id]
                 name = ("缺失 · " if self.canvas.images[asset.id].isNull() else "") + asset.name
-            self.layers.addItem(f"{name}   {layer.rotation}°")
+            prefix = "已锁定 · " if layer.locked else ""
+            self.layers.addItem(f"{prefix}{name}   {layer.rotation}°")
         self.layers.blockSignals(False)
         self._highlight(self.canvas.selected)
         self.canvas.update()
 
     def _highlight(self, index):
         layer = self.workspace.scene.layers[index] if index >= 0 else None
+        self.layer_lock.setText("解锁图层" if layer and layer.locked else "锁定图层")
+        self.layer_lock.setEnabled(layer is not None and not self.canvas.locked)
         self.spells.select_layer(layer)
         self.layers.blockSignals(True)
         self.layers.setCurrentRow(self.layers.count() - index - 1 if index >= 0 else -1)

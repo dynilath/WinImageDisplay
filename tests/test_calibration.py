@@ -173,7 +173,7 @@ class CalibrationTests(unittest.TestCase):
             path = Path(root) / "workspace.json"
             path.write_text(json.dumps(old), encoding="utf8")
             w = Workspace.load(path)
-            self.assertEqual(w.version, 5)
+            self.assertEqual(w.version, 6)
             self.assertEqual(w.assets["a"].display_scale, 1.25)
             self.assertEqual(w.assets["b"].display_scale, 1.5625)
             self.assertEqual(w.assets["b"].view.scale, 0.25)

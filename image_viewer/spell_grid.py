@@ -36,6 +36,8 @@ def spell_transform(scene, assets, layer):
     """由原始落点计算吸附位置，保留拖动过程中不足一格的位移。"""
     anchor = QPointF(layer.x, layer.y)
     origin, size = _map_grid(scene, assets, anchor)
+    if layer.locked:
+        return QTransform().translate(anchor.x(), anchor.y()).scale(size, size)
     shape = SPELLS[layer.spell.kind][1]
     centered = shape in ("cone", "line") or (shape == "square" and steps(layer.spell.feet) % 2)
     offset = 0.5 if centered else 0
