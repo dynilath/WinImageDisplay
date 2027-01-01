@@ -1,66 +1,27 @@
-"""素材双线校准。第一条线跟随地图，第二条线始终以屏幕逻辑像素测量。"""
-
-from copy import deepcopy
+"""只量原图一整格和屏幕上一枚棋子，格子的尺数由素材配置决定。"""
 
 from PyQt5.QtCore import QLineF, QPointF, QRectF, Qt, QTimer, pyqtSignal
-from PyQt5.QtGui import QColor, QPainter, QPen
-from PyQt5.QtWidgets import QComboBox, QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
+from PyQt5.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 
-from .map_view import ZoomableMapView, paint_grid
-from .regions import grid_clip
-from .workspace import Asset, Calibration
-
-
-class GridSizeBox(QComboBox):
-    """每个印刷格在两个方向上分别包含几枚棋子。"""
-    def __init__(self, divisions):
-        super().__init__()
-        for n in range(1, 21):
-            self.addItem(f"{5*n} 尺   ·   {n} × {n} 格", n)
-        self.setCurrentIndex(divisions - 1)
-
-
-def _draw_reference(painter, line, circle=False):
-    """外伸的刻度在实体底座遮住直径线时也能看到。"""
-    painter.save()
-    painter.resetTransform()
-    painter.setRenderHint(QPainter.Antialiasing)
-    painter.setBrush(Qt.NoBrush)
-    color = QColor("#ffce54" if circle else "#42edff")
-    for ink, width in ((QColor(0, 0, 0, 195), 4), (color, 2)):
-        painter.setPen(QPen(ink, width))
-        painter.drawLine(line)
-        if circle:
-            center, radius = line.center(), line.length() / 2
-            painter.drawEllipse(center, radius, radius)
-            for direction in (QPointF(1, 0), QPointF(-1, 0), QPointF(0, 1), QPointF(0, -1)):
-                painter.drawLine(center + direction * radius, center + direction * (radius + 10))
-        else:
-            for point in (line.p1(), line.p2()):
-                painter.drawEllipse(point, 4, 4)
-    painter.restore()
+from .calibration_graphics import draw_cell, draw_reference
+from .calibration_guide import show_guide
+from .map_view import ZoomableMapView
+from .workspace import Calibration
 
 
 class CalibrationCanvas(ZoomableMapView):
     measured = pyqtSignal()
 
-    def __init__(self, pixmap, asset):
+    def __init__(self, pixmap):
         super().__init__()
         self.pixmap = pixmap
-        self.asset = deepcopy(asset) if asset else Asset("", "", pixmap.width(), pixmap.height())
         self.bounds = QRectF(pixmap.rect())
-        self.clip = grid_clip(self.asset)
         self.material = QLineF()
         self.diameter = QLineF()
         self.set_tool("ruler")
         self.gesture.connect(self._measure)
 
     def screen_step(self, enabled):
-        if enabled:
-            self.asset.cell_px = self.material.length()
-            grid = self.asset.grid
-            grid.origin_x = self.material.x1() % self.asset.cell_px
-            grid.origin_y = self.material.y1() % self.asset.cell_px
         self.locked = enabled
         self.set_tool("diameter" if enabled else "ruler")
         self.diameter = QLineF()
@@ -100,11 +61,12 @@ class CalibrationCanvas(ZoomableMapView):
         screen = self.tool == "diameter"
         dragging = self.start is not None and not self._pan
         painter.save()
-        if screen and not dragging and not self.diameter.isNull():
-            # 把第一枚棋子放进起点旁的 5 尺小格，不能把整幅原格压进圆内。
+        aligned = screen and not dragging and not self.diameter.isNull()
+        if aligned:
+            # 校准预览只对齐原图整格，不叠加素材的次级网格。
             painter.resetTransform()
             painter.translate(self.diameter.center())
-            step = self.asset.play_cell_px
+            step = self.material.length()
             scale = self.diameter.length() / step
             painter.scale(scale, scale)
             anchor = self.material.p1()
@@ -114,24 +76,19 @@ class CalibrationCanvas(ZoomableMapView):
         elif screen:
             painter.setOpacity(0.25)
         painter.drawPixmap(0, 0, self.pixmap)
-        if screen and not dragging and not self.diameter.isNull():
-            paint_grid(painter, self.asset, self.clip)
-            # 在黄圈外标出完整小格，便于在纸面格线很浅时核对棋子。
+        if aligned:
             painter.resetTransform()
-            side = self.diameter.length()
-            box = QRectF(0, 0, side, side)
-            box.moveCenter(self.diameter.center())
-            painter.setBrush(Qt.NoBrush)
-            for ink, width in ((QColor(0, 0, 0, 155), 3), (QColor("#42edff"), 1)):
-                painter.setPen(QPen(ink, width))
-                painter.drawRect(box)
+            draw_cell(painter, self.diameter)
         painter.restore()
+        painter.save()
+        painter.resetTransform()
         if screen:
             line = QLineF(self.start, self.end) if dragging else self.diameter
             if not line.isNull():
-                _draw_reference(painter, line, circle=True)
+                draw_reference(painter, line, circle=True)
         elif not dragging and not self.material.isNull():
-            _draw_reference(painter, self.transform().map(self.material))
+            draw_reference(painter, self.transform().map(self.material))
+        painter.restore()
 
 
 class CalibrationWizard(QDialog):
@@ -145,17 +102,15 @@ class CalibrationWizard(QDialog):
         self.title.setStyleSheet("font-weight: bold; font-size: 16px")
         self.hint = QLabel()
         self.hint.setWordWrap(True)
-        root.addWidget(self.title)
+        header = QHBoxLayout()
+        header.addWidget(self.title, 1)
+        self.help_button = QPushButton("如何操作？")
+        self.help_button.setAutoDefault(False)
+        self.help_button.clicked.connect(lambda: show_guide(self, screen=self.canvas.tool == "diameter"))
+        header.addWidget(self.help_button)
+        root.addLayout(header)
         root.addWidget(self.hint)
-        self.canvas = CalibrationCanvas(pixmap, asset)
-        sizes = QHBoxLayout()
-        sizes.addWidget(QLabel("原图每格"))
-        self.grid_size = GridSizeBox(self.canvas.asset.grid.divisions)
-        self.grid_size.currentIndexChanged.connect(self._size_changed)
-        sizes.addWidget(self.grid_size)
-        sizes.addWidget(QLabel("每个小格放一枚 5 尺棋子"))
-        sizes.addStretch()
-        root.addLayout(sizes)
+        self.canvas = CalibrationCanvas(pixmap)
         self.canvas.measured.connect(self._update_step)
         root.addWidget(self.canvas, 1)
         row = QHBoxLayout()
@@ -177,12 +132,6 @@ class CalibrationWizard(QDialog):
     def _fit(self):
         self.canvas.fit(self.canvas.bounds)
 
-    def _size_changed(self):
-        grid = self.canvas.asset.grid
-        grid.divisions = self.grid_size.currentData()
-        grid.enabled = grid.divisions > 1
-        self.canvas.update()
-
     def _step(self, screen):
         self.canvas.screen_step(screen)
         self._update_step()
@@ -193,12 +142,12 @@ class CalibrationWizard(QDialog):
         self.back.setEnabled(screen)
         if screen:
             self.title.setText("2 / 2    画屏幕参考线")
-            self.hint.setText("沿棋子底座直径拖动，让黄圈贴合外沿。青框表示一个 5 尺格。松开后可用滚轮微调。")
+            self.hint.setText("把棋子放在屏幕上，从底座边缘拖到正对面。松开后可用滚轮微调，让黄圈贴合底座。")
             self.next.setText("应用校准")
             self.next.setEnabled(not c.diameter.isNull())
         else:
             self.title.setText("1 / 2    画素材参考线")
-            self.hint.setText("从原图格线交点拖到相邻交点，量完整一格。10 尺地图也画一整格。可滚轮缩放、中键平移或重画。")
+            self.hint.setText("从原图格线交点拖到相邻交点，量完整一格。可滚轮缩放、中键平移或重画。")
             self.next.setText("下一步")
             self.next.setEnabled(not c.material.isNull())
 
@@ -216,6 +165,8 @@ def calibrate(pixmap, asset, parent):
     dialog.setWindowModality(Qt.WindowModal)
     result = dialog.calibration if dialog.exec_() else None
     if result and asset is not None:
-        asset.grid = dialog.canvas.asset.grid
+        anchor = dialog.canvas.material.p1()
+        asset.grid.origin_x = anchor.x() % result.image_px
+        asset.grid.origin_y = anchor.y() % result.image_px
     dialog.deleteLater()
     return result

@@ -434,25 +434,39 @@ class WindowTests(unittest.TestCase):
         editor = lib.edit()
         self.addCleanup(lambda: [d.reject() for d in list(lib.editors.values())])
         self.assertEqual(single.canvas.scale, 0.65)
-
-        def change_scale():
-            asset.grid.divisions = 2
-            asset.grid.origin_x = 33
-            return asset.calibration
-
-        with patch("image_viewer.asset_library.calibrate", side_effect=lambda *_: change_scale()):
-            lib.calibrate(asset.id)
-        self.assertEqual(single.canvas.scale, 1.3)
-        self.assertEqual(editor.grid_size.currentData(), 2)
+        editor.grid_size.setCurrentIndex(1)
         self.assertEqual(editor.divisions.currentData(), 2)
-        self.assertEqual(editor.ox.value(), 33)
-        self.assertEqual(win.canvas.bounds(win.canvas.scene.layers[0]).width(), 780)
+        self.assertEqual(win.canvas.bounds(win.canvas.scene.layers[0]).width(), 390)
         editor.enabled.setChecked(False)
         editor.accept()
+        self.assertEqual(single.canvas.scale, 1.3)
+        self.assertEqual(win.canvas.bounds(win.canvas.scene.layers[0]).width(), 780)
         saved = Workspace.load(win.path).assets[asset.id]
         self.assertFalse(saved.grid.enabled)
         self.assertEqual(saved.grid.divisions, 2)
+        self.assertEqual(saved.calibration, Calibration(100, 65))
         self.assertAlmostEqual(saved.play_cell_px * saved.display_scale, 65)
+
+    def test_external_calibration_merges_with_unsaved_printed_size(self):
+        win, lib = self.win, self.win.library
+        asset = self.add_map()
+        asset.grid.divisions = 1
+        asset.grid.enabled = False
+        editor = lib.edit()
+        self.addCleanup(lambda: [d.reject() for d in list(lib.editors.values())])
+        editor.grid_size.setCurrentIndex(1)
+        measured = Calibration(120, 90)
+        with patch("image_viewer.asset_library.calibrate", return_value=measured):
+            lib.calibrate(asset.id)
+        self.assertEqual(asset.grid.divisions, 1)
+        self.assertEqual(editor.asset.calibration, measured)
+        self.assertEqual(editor.grid_size.currentData(), 2)
+        self.assertTrue(editor.enabled.isChecked())
+        editor.accept()
+        saved = Workspace.load(win.path).assets[asset.id]
+        self.assertEqual(saved.calibration, measured)
+        self.assertEqual(saved.grid.divisions, 2)
+        self.assertEqual(saved.cell_px * saved.display_scale, 180)
 
     def test_calibrate_from_library_shortcut(self):
         asset = self.add_map()
@@ -465,10 +479,9 @@ class WindowTests(unittest.TestCase):
             try:
                 c = dialog.canvas
                 c.scale = 2
-                c.center = QPointF(300, 200)
-                center = c.rect().center()
-                QTest.mousePress(c, Qt.LeftButton, pos=center)
-                QTest.mouseRelease(c, Qt.LeftButton, pos=center + QPoint(120, 0))
+                c.center = QPointF(c.width()/4, c.height()/4)
+                QTest.mousePress(c, Qt.LeftButton, pos=QPoint(350, 200))
+                QTest.mouseRelease(c, Qt.LeftButton, pos=QPoint(470, 200))
                 dialog.next.click()
                 QTest.mousePress(c, Qt.LeftButton, pos=QPoint(30, 200))
                 QTest.mouseRelease(c, Qt.LeftButton, pos=QPoint(120, 200))
@@ -481,6 +494,10 @@ class WindowTests(unittest.TestCase):
         QTimer.singleShot(0, draw)
         QTest.keyClick(win.library.items, Qt.Key_K, Qt.ControlModifier)
         self.assertEqual(asset.calibration, Calibration(60, 90))
+        self.assertEqual(asset.grid.divisions, 2)
+        self.assertEqual(asset.grid.seeds, [[125, 100]])
+        self.assertAlmostEqual(asset.grid.origin_x, 55)
+        self.assertAlmostEqual(asset.grid.origin_y, 40)
         win._place(asset.id)
         self.assertAlmostEqual(win.canvas.bounds(win.workspace.scene.layers[0]).width(), 1800)
         self.assertEqual(Workspace.load(win.path).assets[asset.id].calibration, Calibration(60, 90))

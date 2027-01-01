@@ -3,20 +3,30 @@
 from copy import deepcopy
 from math import hypot
 
-from PyQt5.QtCore import QPointF, QRect, QRectF, Qt, QTimer, pyqtSignal
+from PyQt5.QtCore import QPointF, QRect, QRectF, QSignalBlocker, Qt, QTimer, pyqtSignal
 from PyQt5.QtGui import QColor, QKeySequence, QPainter, QPen
 from PyQt5.QtWidgets import (
-    QAction, QActionGroup, QCheckBox, QColorDialog, QDialog, QDialogButtonBox, QDoubleSpinBox,
+    QAction, QActionGroup, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
     QFormLayout, QFrame, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
     QPushButton, QScrollArea, QShortcut, QSizePolicy, QSpinBox, QTabWidget, QToolBar,
     QToolButton, QVBoxLayout, QWidget,
 )
 
-from .calibration_wizard import GridSizeBox, calibrate
+from .calibration_guide import show_guide
+from .calibration_wizard import calibrate
 from .grid_detection import detect_grid
 from .map_view import ZoomableMapView, paint_grid
 from .regions import grid_clip, grid_room, rectangle, wall_path
 from .wall_detection import MAX_WALLS, detect_walls
+
+
+class GridSizeBox(QComboBox):
+    """每个印刷格在两个方向上分别包含几枚棋子。"""
+    def __init__(self, divisions):
+        super().__init__()
+        for n in range(1, 21):
+            self.addItem(f"{5*n} 尺   ·   {n} × {n} 格", n)
+        self.setCurrentIndex(divisions - 1)
 
 
 def number(value, low, high, suffix="", decimals=0):
@@ -149,8 +159,11 @@ class AssetEditor(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         footer.addWidget(buttons)
-        for widget in (self.pixels, self.ox, self.oy, self.opacity):
-            widget.valueChanged.connect(self._sync)
+        # 只有主动编辑数值时才写回，切换尺数不能用输入框的显示精度覆盖测量值。
+        self.pixels.valueChanged.connect(lambda value: self._sync(pitch=value))
+        self.ox.valueChanged.connect(lambda value: self._sync(origin_x=value))
+        self.oy.valueChanged.connect(lambda value: self._sync(origin_y=value))
+        self.opacity.valueChanged.connect(self._sync)
         for widget in (self.grid_size, self.divisions):
             widget.currentIndexChanged.connect(self._size_changed)
         for widget in (self.enabled, self.sub_only, self.limited):
@@ -258,16 +271,23 @@ class AssetEditor(QDialog):
         self.group_path.setPlaceholderText("可用 / 分隔多级分组")
         form.addRow("分组", self.group_path)
         form.addRow("原图尺寸", QLabel(f"{a.width} × {a.height} px"))
-
-        form = self._section(page, "棋子尺寸校准")
         self.grid_size = GridSizeBox(a.grid.divisions)
         form.addRow("原图每格", self.grid_size)
+
+        form = self._section(page, "棋子尺寸校准")
         self.summary = QLabel()
         self.summary.setWordWrap(True)
         form.addRow(self.summary)
         self.calibrate_button = QPushButton("用棋子校准  ·  Ctrl+K")
         self.calibrate_button.clicked.connect(self._calibrate)
-        form.addRow(self.calibrate_button)
+        self.help_button = QPushButton("如何操作？")
+        self.help_button.setAutoDefault(False)
+        self.help_button.clicked.connect(lambda: show_guide(self))
+        actions = QHBoxLayout()
+        actions.setSpacing(6)
+        actions.addWidget(self.calibrate_button, 1)
+        actions.addWidget(self.help_button)
+        form.addRow(actions)
         # 窗口级快捷键在其他页也可用。
         QShortcut(QKeySequence("Ctrl+K"), self, self._calibrate)
 
@@ -409,29 +429,32 @@ class AssetEditor(QDialog):
         }[mode])
 
     def _size_changed(self, index):
-        for widget in (self.grid_size, self.divisions):
-            widget.blockSignals(True)
-            widget.setCurrentIndex(index)
-            widget.blockSignals(False)
-        self.enabled.setChecked(index > 0)
+        with QSignalBlocker(self.grid_size), QSignalBlocker(self.divisions), QSignalBlocker(self.enabled):
+            self.grid_size.setCurrentIndex(index)
+            self.divisions.setCurrentIndex(index)
+            self.enabled.setChecked(index > 0)
         self._sync()
 
-    def _sync(self):
+    def _sync(self, *, pitch=None, origin_x=None, origin_y=None):
         a, g = self.asset, self.asset.grid
         at_size = a.calibration is not None and self.preview.scale == a.display_scale
-        a.cell_px = self.pixels.value()
+        if pitch is not None:
+            a.cell_px = pitch
+        if origin_x is not None:
+            g.origin_x = origin_x
+        if origin_y is not None:
+            g.origin_y = origin_y
         g.enabled, g.divisions = self.enabled.isChecked(), self.divisions.currentData()
         self.sub_only.setEnabled(g.divisions > 1)
         g.only_subdivisions = self.sub_only.isChecked()
         self.grid_info.setText(f"每个原格包含 {g.divisions**2} 个 5 尺格。隐藏补线不改变尺寸和法术判定。")
-        g.origin_x, g.origin_y = self.ox.value(), self.oy.value()
         g.opacity, g.limited = self.opacity.value(), self.limited.isChecked()
         self.color.setText(g.color)
         fg = "black" if QColor(g.color).lightness() > 135 else "white"
         self.color.setStyleSheet(f"background: {g.color}; color: {fg}")
         if a.calibration:
-            self.summary.setText(f"已校准  ·  每个 5 尺格放一枚棋子\n"
-                                 f"原图 {a.play_cell_px:.2f} px → 屏幕 {a.calibration.screen_px:.1f} px")
+            self.summary.setText(f"已校准  ·  棋子直径 {a.calibration.screen_px:.1f} px\n"
+                                 f"原图一格 {a.cell_px:.2f} px → 屏幕 {a.cell_px * a.display_scale:.1f} px")
         else:
             self.summary.setText("未校准")
         self.wall_count.setText(f"共 {len(a.walls)} 段墙线")
@@ -443,12 +466,11 @@ class AssetEditor(QDialog):
     def _load_measurement(self, source):
         self.asset.calibration = source.calibration
         grid = source.grid
-        self.grid_size.setCurrentIndex(grid.divisions - 1)
-        self.enabled.setChecked(grid.enabled)
-        self.pixels.setValue(source.cell_px)
-        self.ox.setValue(grid.origin_x)
-        self.oy.setValue(grid.origin_y)
-        self._sync()
+        with QSignalBlocker(self.pixels), QSignalBlocker(self.ox), QSignalBlocker(self.oy):
+            self.pixels.setValue(source.cell_px)
+            self.ox.setValue(grid.origin_x)
+            self.oy.setValue(grid.origin_y)
+        self._sync(pitch=source.cell_px, origin_x=grid.origin_x, origin_y=grid.origin_y)
 
     def _calibrate(self):
         measured = deepcopy(self.asset)
@@ -593,9 +615,19 @@ class AssetEditor(QDialog):
         if not self.group_path.isModified():
             self.group_path.setText(" / ".join(current.group))
 
+        # 其他窗口校准时，保留本页尚未保存的尺数和补线开关。
+        def subdivision(a):
+            return a.grid.divisions, a.grid.enabled
+
+        if subdivision(current) != subdivision(self._original):
+            if subdivision(self.asset) == subdivision(self._original):
+                self.grid_size.setCurrentIndex(current.grid.divisions - 1)
+                self.enabled.setChecked(current.grid.enabled)
+            self._original.grid.divisions, self._original.grid.enabled = subdivision(current)
+
         def measurement(a):
             g = a.grid
-            return a.calibration, a.cell_px, g.origin_x, g.origin_y, g.divisions
+            return a.calibration, a.cell_px, g.origin_x, g.origin_y
 
         previous = measurement(self._original)
         if measurement(current) == previous:
@@ -606,8 +638,6 @@ class AssetEditor(QDialog):
         self._original.cell_px = current.cell_px
         self._original.grid.origin_x = current.grid.origin_x
         self._original.grid.origin_y = current.grid.origin_y
-        self._original.grid.divisions = current.grid.divisions
-        self._original.grid.enabled = current.grid.enabled
 
     def has_changes(self):
         return (self.asset != self._original or self.name.text() != self.asset.name
